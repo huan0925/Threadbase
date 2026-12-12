@@ -8,21 +8,29 @@ the README roadmap) as they ship.
 - [ ] **Verify Gemini paging past 100 chats on the real site.** v0.4.4 pages
       the chat list by reloading the sync tab with the next-page token. Being
       tested against a real account with more than 100 chats.
+- [ ] **Verify ChatGPT archived chats and Projects on a real account.** The
+      sync reads them (see
+      [the spec](docs/specs/chatgpt-archived-and-projects.md)); tested with a
+      fake chatgpt.com only. Check that they show up in search, that counts
+      look right, and that a project chat's link opens it.
 
 ## Done
 
 - [x] **Back up and restore your data** (v0.6.0). Popup → Back up & restore.
       Download a `.json` backup (or Markdown to read), and import it again.
       Import adds missing chats and keeps the newer copy of each.
+- [x] **Fast search for large histories** (v0.7.0).
+- [x] **ChatGPT archived chats and chats in your own Projects** (unreleased).
+      If either can't be read, the rest still syncs and the popup says so.
+- [x] **Repo cleanup, mostly.** `main` is the default branch
+      ([#1](https://github.com/huan0925/Threadbase/pull/1) merged) and the
+      old v0.1.x CLI releases are gone.
 
 ## Next
 
-- [ ] **Repo cleanup.**
-  - [x] Create `main` and open a PR into it
-        ([huan0925/Threadbase#1](https://github.com/huan0925/Threadbase/pull/1)).
-  - [ ] Merge the PR (owner), then make `main` the default branch
-        (Settings → General → Default branch).
-  - [ ] Delete the old v0.1.0–v0.1.2 CLI releases and their tags (owner, manual).
+- [ ] **Delete leftover git tags and branches (owner).** Tags `v0.1.1` and
+      `v0.1.2` (their releases are already gone), and branches already in
+      `main`: `claude/vigilant-carson-kirule`, `claude/project-thread-fdekmk`.
 - [ ] **Chrome Web Store listing.** This also gives automatic updates.
   - Remove `key` from the uploaded manifest. The store assigns its own ID,
     so store users start fresh or restore a backup.
@@ -32,8 +40,13 @@ the README roadmap) as they ship.
 
 ## Missing data
 
-- [ ] ChatGPT archived chats.
-- [ ] Chats inside ChatGPT Projects.
+- [ ] ChatGPT Projects that others shared with you (only your own are read,
+      with `owned_only=true`).
+- [ ] ChatGPT's main chat list may stop early on very large accounts. A
+      vendor of a recovery tool reported (July 2026) the list ending at 775
+      of about 10,500 chats with no error, and finding the rest through
+      ChatGPT's own search. Unverified here; worth checking with a large
+      account.
 - [ ] Gemini chats with more than 100 turns (only the first page of turns is
       saved).
 - [ ] Images and attachments (all services save text only).
@@ -42,6 +55,7 @@ the README roadmap) as they ship.
 
 - [ ] More services: Perplexity, Microsoft Copilot, Grok, DeepSeek.
 - [ ] Render Markdown (code blocks, lists, tables) in the saved-copy viewer.
+- [ ] Show where a ChatGPT result came from ("Archived", the project's name).
 - [ ] Firefox support.
 - [ ] Full-text index for very large histories. Since v0.7.0 the popup opens
       without reading every chat, and searches scan newest-first, stopping

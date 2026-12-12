@@ -237,8 +237,8 @@ signed in on that site in this browser.
 |---|---|
 | Chats from the phone and desktop apps | ChatGPT Temporary Chats, Claude incognito chats, and Gemini chats made with Gemini Apps Activity off (the services don't keep them) |
 | Chats you later delete on the site (Threadbase keeps its copy) | Other accounts. For Gemini with several Google accounts, only the default one |
-| | Chats deleted on the site before Threadbase saved them |
-| | Not yet: ChatGPT archived chats, ChatGPT Projects, images and files ([Limitations](#limitations)) |
+| ChatGPT archived chats and chats in your own Projects | Chats deleted on the site before Threadbase saved them |
+| | Not yet: ChatGPT Projects that others shared with you, images and files ([Limitations](#limitations)) |
 
 </details>
 
@@ -293,7 +293,12 @@ has to read everything, which takes a few seconds at that size.
 - **Gemini:**
   - Only the reply draft you chose is saved.
   - Very long chats (over 100 turns) may be saved only in part.
-- **ChatGPT:** archived chats and chats in Projects may not be included yet.
+- **ChatGPT:**
+  - Archived chats and chats in your own Projects are included. Projects
+    that others shared with you aren't yet.
+  - If the archived chats or Projects can't be read (for example, after a
+    change on chatgpt.com), the rest still syncs and the popup says what it
+    couldn't read.
 - Images and files aren't saved, only text.
 - Chats you delete on a site stay in Threadbase.
 - Firefox and Safari aren't supported yet.
@@ -333,7 +338,7 @@ flowchart LR
 | Path | Purpose |
 | ---- | ------- |
 | `src/providers/` | One client per site: list conversations, fetch one, normalize it. |
-| `src/sync.ts` | Downloads only conversations that are new or changed since the last sync. |
+| `src/sync.ts` | Downloads only conversations that are new or changed since the last sync, across all of a site's lists (ChatGPT: main, archived, each project). |
 | `src/content/` | Runs in each site's tab and syncs with the user's session. |
 | `src/content/gemini-page.ts`, `src/gemini-backfill.ts` | Gemini: read the page's own replies, steer the background sync tab. |
 | `src/background.ts` | Stores conversations, tracks sync status, opens a tab when Sync is pressed. |
