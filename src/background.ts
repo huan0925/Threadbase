@@ -11,6 +11,7 @@ import {
   onGeminiStepDone,
   onGeminiTabRemoved,
   onGeminiWatchdog,
+  rearmGeminiContinue,
   startGeminiSync,
 } from "./gemini-backfill.ts";
 import { NOT_LOGGED_IN, readStatus, type BackgroundRequest, type BackgroundResponse, type ContentRequest, type SyncBeginResponse } from "./messages.ts";
@@ -103,6 +104,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 // Scheduled syncs, on top of syncing when a site is opened and the Sync buttons.
 void scheduleAutoSync();
+void rearmGeminiContinue();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && AUTO_SYNC_KEY in changes) void scheduleAutoSync();
 });

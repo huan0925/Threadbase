@@ -56,6 +56,12 @@ Each ticket is done test-first (red, green, refactor).
   loads per run and stores `gemini:lastRun`; the popup shows it, and the
   pause end after a robot check, and how many chats are left.
 
-## T8. Docs
+## T8. Failing chats
+
+- `gemini:failed` keeps each failed chat's list time and count;
+  `geminiQueue` puts failing chats last and leaves them out after 3 until
+  they change; a repeat failure doesn't count toward the robot check.
+
+## T9. Docs
 
 README and BACKLOG.

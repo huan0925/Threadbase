@@ -552,7 +552,7 @@ test("Gemini reads in short runs and continues after a break", async () => {
 
 test("after a robot check, automatic Gemini syncs wait, and the Sync button still runs", async () => {
   fakeSites.geminiStallReads = true;
-  addGeminiChat("c_jjjj0000eeee1111", "多肉換盆", 1793000000, "多肉什麼時候換盆？", "春秋兩季最好。");
+  addGeminiChat("c_jjjj0000eeee1111", "仙人掌換盆", 1793000000, "仙人掌什麼時候換盆？", "春秋兩季最好。");
   const popup = await openPopup();
   await popup.evaluate(() => chrome.runtime.sendMessage({ type: "start-sync", source: "gemini" }));
   // The sync tab waits on a chat Gemini doesn't answer; the watchdog finds it silent.
@@ -582,12 +582,16 @@ test("after a robot check, automatic Gemini syncs wait, and the Sync button stil
   assert.equal((await status("gemini")).running, false);
   assert.ok(!context.pages().some((p) => p.url().startsWith("https://gemini.google.com")), "no sync tab opened");
 
-  // The user's own Sync runs at once, and a sync that gets through clears the pause.
-  const after = await syncGeminiFromPopup(popup);
+  // The user's own Sync, still offered beside Open Gemini, runs at once; a sync that gets through clears the pause.
+  const blocked = await status("gemini");
+  const row = popup.locator(".source-row", { hasText: "Gemini" });
+  assert.deepEqual(await row.locator("button").allTextContents(), ["Open Gemini", "Sync"]);
+  await row.locator("button", { hasText: "Sync" }).click();
+  const after = await waitForStatus("gemini", (s) => s.lastSuccessAt !== blocked.lastSuccessAt && !s.running, 40_000);
   assert.equal(after.error, null);
   assert.equal(after.lastResult?.fetched, 1);
   assert.equal(await localValue("gemini:robotPause"), undefined);
-  assert.deepEqual(await resultTitles(popup, "換盆"), ["多肉換盆"]);
+  assert.deepEqual(await resultTitles(popup, "換盆"), ["仙人掌換盆"]);
   await popup.close();
 });
 

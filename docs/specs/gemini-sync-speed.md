@@ -37,14 +37,17 @@ on where it stopped. Long-chat paging (PR #6) is not part of this.
    automatic syncs (opening Gemini, the schedule, continuing a sync) wait
    30 minutes, doubling with each check in a row up to 6 hours. The popup's
    Sync button still runs at once and shows the tab so the user can pass the
-   check. A sync that ends without a check clears the pause. When the pause
-   ends, the sync continues by itself.
+   check, and keeps a Sync button beside Open Gemini for that. A sync that
+   ends without a check clears the pause. When the pause ends, the sync
+   continues by itself; the alarm for that is set again if Chrome drops it
+   (restart, update).
 2. **Carry on where it stopped.** Continuing reads only chats not read yet
    (new or changed since their last read). If the chat list was never read to
    the end, it lists again from the start (a few seconds per page).
 3. **List only as far as needed.** Once the list has been read to the end
    once, a full sync stops paging at the first list page with no new or
-   changed chats. This assumes Gemini lists chats by latest activity, so
+   changed chats. Paging follows each load's first list call (the one that
+   carries the page token), not other list calls the page may make. This assumes Gemini lists chats by latest activity, so
    older pages can't hold changes (to be confirmed in the real-account test).
 4. **Short runs.** A run reads at most 40 chats, then stops and continues by
    itself 10 minutes later, in a background tab that isn't shown, until every
@@ -56,7 +59,13 @@ on where it stopped. Long-chat paging (PR #6) is not part of this.
    load; after 2 such misses in one run it stops trying for that run.
 6. **Pauses vary.** The pause before opening a chat in the page is 2 to 4 s;
    before a full load, 5 to 8 s.
-7. **Run report.** The popup shows the last Gemini run: chats read, how long
+7. **Chats that keep failing don't hold up the rest.** A chat that failed
+   to read since it last changed goes to the end of the queue, a repeat
+   failure doesn't count toward the robot check (3 failures in a row), and
+   after 3 failures it waits until it changes. Without this, a few chats
+   deleted on Gemini would end every run as a "robot check" and pause
+   syncing for good.
+8. **Run report.** The popup shows the last Gemini run: chats read, how long
    it took, page loads, chats opened in the page (and how many by address
    switch), and list loads. This is how the real-account test measures the
    change.
@@ -82,7 +91,8 @@ until one listing completes.
 
 ## Assumptions (checked only by the real-account test)
 
-- Gemini's chat list is ordered by latest activity.
+- Gemini's chat list is ordered by latest activity (pinned chats may break
+  this; the real-account test checks it).
 - Gemini's router loads a chat when the address changes and a `popstate`
   event fires.
 - 40 chats per run with 10-minute breaks stays under Google's threshold.

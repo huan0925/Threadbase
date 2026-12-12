@@ -27,6 +27,21 @@ test("queues new and changed chats, newest first", () => {
   assert.deepEqual(geminiQueue(index, known), ["c_changed", "c_new", "c_old"]);
 });
 
+test("queues chats that failed before last, and leaves out ones that keep failing until they change", () => {
+  const index = {
+    c_failedOnce: { title: "", updatedAt: 500 },
+    c_new: { title: "", updatedAt: 300 },
+    c_givenUp: { title: "", updatedAt: 400 },
+    c_givenUpChanged: { title: "", updatedAt: 450 },
+  };
+  const failed = {
+    c_failedOnce: { updatedAt: 500, count: 1 },
+    c_givenUp: { updatedAt: 400, count: 3 },
+    c_givenUpChanged: { updatedAt: 420, count: 3 },
+  };
+  assert.deepEqual(geminiQueue(index, new Map(), failed), ["c_givenUpChanged", "c_new", "c_failedOnce"]);
+});
+
 test("merges a partial page load into what was stored, in time order", () => {
   const existing: StoredConversation = {
     source: "gemini",

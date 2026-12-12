@@ -59,6 +59,8 @@ let listToken: string | null = null;
 let listChanged: Promise<boolean> = Promise.resolve(true);
 /** Gemini refused a call Threadbase rewrote (larger pages or a list page). */
 let rewriteRefused = false;
+/** How many rewritten calls Gemini refused, so a chat's step only counts refusals made after it began. */
+let refusals = 0;
 
 /** Problems parsing captured responses, for the diagnosis shown when a sync finds no chats. */
 let parseError = "";
@@ -72,16 +74,23 @@ function onCaptured(call: CapturedCall): void {
     } catch (error) {
       parseError = error instanceof Error ? error.message : String(error);
       // Gemini refused the page's call; if Threadbase rewrote it, that's why.
-      if (call.modified) rewriteRefused = true;
+      if (call.modified) {
+        rewriteRefused = true;
+        refusals++;
+      }
       continue;
     }
     if (rpcid === RPC_LIST_CHATS) {
+      const listed = sendToBackground<{ changed: boolean } | null>({ type: "gemini-listed", chats: listChats(payload) });
+      // Paging follows the load's first list call, the one that carries the
+      // page token (see gemini-page.ts), not any later list the page makes.
+      if (listedAt === 0) {
+        listToken = nextListToken(payload);
+        listChanged = listed.then((reply) => reply?.changed ?? true, () => true);
+      } else {
+        listed.catch(() => {});
+      }
       listedAt = Date.now();
-      listToken = nextListToken(payload);
-      listChanged = sendToBackground<{ changed: boolean } | null>({ type: "gemini-listed", chats: listChats(payload) }).then(
-        (reply) => reply?.changed ?? true,
-        () => true,
-      );
       continue;
     }
     // Each turn starts with [chatId, responseId], so the chat id needs no request body.
@@ -132,14 +141,15 @@ function chatLink(id: string): HTMLAnchorElement | null {
   ) ?? null;
 }
 
-async function capture(id: string, opened: GeminiOpened): Promise<void> {
-  await waitFor(() => readChats.has(id) || rewriteRefused, CHAT_TIMEOUT_MS);
+/** Waits for a chat's read; `since` is the refusal count when its step began (0 on a fresh page). */
+async function capture(id: string, opened: GeminiOpened, since = 0): Promise<void> {
+  await waitFor(() => readChats.has(id) || refusals > since, CHAT_TIMEOUT_MS);
   return follow(
     await sendToBackground<GeminiInstruction>({
       type: "gemini-step-done",
       id,
       ok: readChats.has(id),
-      enlargeFailed: rewriteRefused,
+      enlargeFailed: refusals > since,
       opened,
     }),
   );
@@ -151,12 +161,13 @@ async function capture(id: string, opened: GeminiOpened): Promise<void> {
  * history. Returns false if the chat's read didn't come in (nothing to undo:
  * the caller loads the page at the new address).
  */
-async function switchTo(id: string, url: string): Promise<boolean> {
+async function switchTo(id: string, url: string, since: number): Promise<boolean> {
   const target = new URL(url);
   history.pushState(null, "", target.pathname + target.search);
   window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
-  await waitFor(() => readChats.has(id) || rewriteRefused, SWITCH_TIMEOUT_MS);
-  if (readChats.has(id) || rewriteRefused) return true;
+  const answered = () => readChats.has(id) || refusals > since;
+  await waitFor(answered, SWITCH_TIMEOUT_MS);
+  if (answered()) return true;
   sessionStorage.setItem(SWITCH_MISSES_KEY, String(switchMisses() + 1));
   return false;
 }
@@ -220,12 +231,14 @@ async function follow(instruction: GeminiInstruction): Promise<void> {
       const link = id ? chatLink(id) : null;
       if (id && link) {
         await sleep(inPagePause());
+        const since = refusals;
         link.click();
-        return capture(id, "click");
+        return capture(id, "click", since);
       }
       if (id && switchMisses() < MAX_SWITCH_MISSES) {
         await sleep(inPagePause());
-        if (await switchTo(id, instruction.url)) return capture(id, "switch");
+        const since = refusals;
+        if (await switchTo(id, instruction.url, since)) return capture(id, "switch", since);
       }
       await sleep(loadPause());
       location.assign(instruction.url);

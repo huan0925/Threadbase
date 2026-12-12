@@ -175,18 +175,17 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number, ge
   let detail: string | null = null;
   let warning = false;
   const pausedUntil = gemini.pause && gemini.pause.until > Date.now() ? gemini.pause.until : null;
+  const pauseNote = pausedUntil ? ` Automatic syncs wait until ${formatClock(pausedUntil)}.` : "";
   if (status.running) {
     const text = status.total > 0 ? `Syncing ${status.done}/${status.total}…` : "Checking for new chats…";
     main = el("span", { className: "status", title: text }, [text]);
   } else if (action) {
     main = el("span", { className: "status needs-you", title: action }, [`⚠ ${action}`]);
-    detail = pausedUntil
-      ? `${synced}. Automatic syncs wait until ${new Date(pausedUntil).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`
-      : synced;
+    detail = pauseNote ? `${synced}.${pauseNote}` : synced;
   } else if (status.error) {
     const text = `Sync failed: ${status.error}`;
     main = el("span", { className: "status error", title: text }, [text]);
-    detail = synced;
+    detail = pauseNote ? `${synced}.${pauseNote}` : synced;
   } else {
     main = el("span", { className: "status", title: synced }, [synced]);
     // Lists the last sync couldn't read (say, ChatGPT's archived chats): never miss them silently.
@@ -202,17 +201,20 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number, ge
   // How the last Gemini run went, so a slow sync can be measured.
   const runLine = gemini.run && !status.running ? describeGeminiRun(gemini.run) : null;
 
-  const button = action
-    ? el("button", { className: "sync-button", onclick: () => void openSite(source) }, [`Open ${SOURCE_NAMES[source]}`])
-    : el(
-        "button",
-        {
-          className: "sync-button",
-          disabled: status.running,
-          onclick: () => void sendToBackground({ type: "start-sync", source }),
-        },
-        ["Sync"],
-      );
+  const syncButton = el(
+    "button",
+    {
+      className: "sync-button",
+      disabled: status.running,
+      onclick: () => void sendToBackground({ type: "start-sync", source }),
+    },
+    ["Sync"],
+  );
+  const openButton = el("button", { className: "sync-button", onclick: () => void openSite(source) }, [
+    `Open ${SOURCE_NAMES[source]}`,
+  ]);
+  // After a robot check, automatic Gemini syncs wait, so Sync stays offered beside Open.
+  const buttons = !action ? [syncButton] : status.error === ROBOT_CHECK ? [openButton, syncButton] : [openButton];
 
   return el("div", { className: "source-row" }, [
     sourceTag(source),
@@ -221,8 +223,16 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number, ge
       ...(detail ? [el("span", { className: warning ? "detail warning" : "detail", title: detail }, [detail])] : []),
       ...(runLine ? [el("span", { className: "detail run", title: runLine }, [runLine])] : []),
     ]),
-    button,
+    ...buttons,
   ]);
+}
+
+/** A time today ("3:30 PM"), or with its day when it's another day. */
+function formatClock(ms: number): string {
+  const time = new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return new Date(ms).toDateString() === new Date().toDateString()
+    ? time
+    : `${new Date(ms).toLocaleDateString([], { weekday: "short" })} ${time}`;
 }
 
 /** "a", "a and b", "a, b and c". */

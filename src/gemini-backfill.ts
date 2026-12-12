@@ -56,6 +56,9 @@ export interface GeminiRun {
   switched: number;
 }
 
+/** Chats that failed to read: the list update time they failed at, and how many times. */
+export type GeminiFailures = Record<string, { updatedAt: number | null; count: number }>;
+
 /** After a robot check, automatic syncs wait until `until`; `strikes` counts checks in a row. */
 export interface RobotPause {
   strikes: number;
@@ -68,6 +71,8 @@ export interface RobotPause {
  * a robot?", rather than pushing on.
  */
 const MAX_FAILURES_IN_A_ROW = 3;
+/** A chat that failed this often waits until it changes. */
+const MAX_CHAT_FAILURES = 3;
 /** A sync tab silent this long is stuck. */
 const STALLED_MS = 60_000;
 export const WATCHDOG_ALARM = "gemini-watchdog";
@@ -97,6 +102,7 @@ export const ROBOT_PAUSE_KEY = "gemini:robotPause";
 /** Overrides RUN_LIMIT (tests and tuning; not in the UI). */
 const RUN_LIMIT_KEY = "gemini:runLimit";
 export const LAST_RUN_KEY = "gemini:lastRun";
+const FAILURES_KEY = "gemini:failed";
 
 // ---- Pure helpers ---------------------------------------------------------------
 
@@ -114,12 +120,28 @@ export function listPageChanged(chats: ConversationSummary[], known: Map<string,
   return chats.some((chat) => !known.has(chat.id) || known.get(chat.id) !== chat.updatedAt);
 }
 
-/** Chats whose list update time differs from the one recorded at their last full read, newest first. */
-export function geminiQueue(index: GeminiIndex, known: Map<string, number | null>): string[] {
-  return Object.entries(index)
+/**
+ * Chats whose list update time differs from the one recorded at their last
+ * full read, newest first. Chats that failed to read since they last changed
+ * come last, so they can't hold up the rest, and after MAX_CHAT_FAILURES
+ * they wait until they change (a chat deleted on Gemini never reads again).
+ */
+export function geminiQueue(index: GeminiIndex, known: Map<string, number | null>, failures: GeminiFailures = {}): string[] {
+  const changed = Object.entries(index)
     .filter(([id, { updatedAt }]) => !known.has(id) || known.get(id) !== updatedAt)
     .sort(([, a], [, b]) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     .map(([id]) => id);
+  const failing = (id: string) => failingSince(failures, index, id);
+  return [
+    ...changed.filter((id) => !failing(id)),
+    ...changed.filter((id) => failing(id) && failures[id]!.count < MAX_CHAT_FAILURES),
+  ];
+}
+
+/** Whether a chat failed to read and hasn't changed since. */
+function failingSince(failures: GeminiFailures, index: GeminiIndex, id: string): boolean {
+  const failure = failures[id];
+  return failure !== undefined && failure.updatedAt === (index[id]?.updatedAt ?? null);
 }
 
 /**
@@ -207,7 +229,7 @@ export function onGeminiListed(chats: ConversationSummary[]): Promise<{ changed:
     const mode = decideSyncMode(await readStatus("gemini"), Date.now());
     if (mode === "full") await startSyncTab("full", null);
     if (mode === "quick") {
-      const queue = geminiQueue(index, known);
+      const queue = geminiQueue(index, known, await readFailures());
       if (queue.length > 0) await startSyncTab("quick", queue);
       else {
         await patchStatus("gemini", {
@@ -256,7 +278,7 @@ export function onGeminiListDone(
     if (diagnosis !== null && Object.keys(index).length === 0) {
       return finish(state, `Couldn't read Gemini's chat list (${diagnosis})`);
     }
-    const queue = geminiQueue(index, new Map(await knownUpdates("gemini")));
+    const queue = geminiQueue(index, new Map(await knownUpdates("gemini")), await readFailures());
     const next: SyncTabState = { ...state, phase: "fetch", queue, index: 0, listed: Object.keys(index).length };
     await writeState(next);
     await patchStatus("gemini", { done: 0, total: queue.length, heartbeatAt: Date.now() });
@@ -279,12 +301,15 @@ export function onGeminiStepDone(
       await chrome.storage.local.set({ [ENLARGE_KEY]: false });
       return { action: "navigate", url: geminiSyncUrl(id, false), id };
     }
+    // A chat that already failed since it last changed is likely gone or
+    // broken, not a sign that Google stopped answering.
+    const wasFailing = await recordChatResult(id, ok);
     const next: SyncTabState = {
       ...state,
       index: state.index + 1,
       fetched: state.fetched + (ok ? 1 : 0),
       failed: state.failed + (ok ? 0 : 1),
-      failedInARow: ok ? 0 : state.failedInARow + 1,
+      failedInARow: ok ? 0 : state.failedInARow + (wasFailing ? 0 : 1),
       inPage: state.inPage + (opened === "load" ? 0 : 1),
       switched: state.switched + (opened === "switch" ? 1 : 0),
     };
@@ -316,7 +341,7 @@ export function onGeminiContinue(): Promise<void> {
   return serialized(async () => {
     if ((await readState()) || (await robotPaused())) return;
     if (!(await readListedToEnd())) return startSyncTab("full", null, true);
-    const queue = geminiQueue(await readIndex(), new Map(await knownUpdates("gemini")));
+    const queue = geminiQueue(await readIndex(), new Map(await knownUpdates("gemini")), await readFailures());
     if (queue.length > 0) await startSyncTab("quick", queue, true);
   });
 }
@@ -326,6 +351,22 @@ export function onGeminiContinue(): Promise<void> {
  * that long is stuck, typically on Google's "are you a robot?" check (which
  * replaces the page, so the content script can't report it): stop and show it.
  */
+/**
+ * Sets the continue alarm again if Chrome dropped it (a browser restart or an
+ * extension update): for a pause after a robot check, or chats left after a run.
+ */
+export function rearmGeminiContinue(): Promise<void> {
+  return serialized(async () => {
+    if ((await chrome.alarms.get(CONTINUE_ALARM)) || (await readState())) return;
+    const pause = await readRobotPause();
+    if (pause && pause.until > Date.now()) return chrome.alarms.create(CONTINUE_ALARM, { when: pause.until });
+    const { lastResult } = await readStatus("gemini");
+    if (pause || (lastResult?.remaining ?? 0) > 0) {
+      await chrome.alarms.create(CONTINUE_ALARM, { when: Date.now() + RUN_BREAK_MS });
+    }
+  });
+}
+
 export function onGeminiWatchdog(): Promise<void> {
   return serialized(async () => {
     const state = await readState();
@@ -406,6 +447,10 @@ async function finish(state: SyncTabState, error?: string, closeTab = true): Pro
   } else if (!error) {
     await chrome.storage.local.remove(ROBOT_PAUSE_KEY);
     if (remaining > 0) await chrome.alarms.create(CONTINUE_ALARM, { when: now + RUN_BREAK_MS });
+  } else {
+    // A run the user started during a pause ended some other way: keep the pause's continue.
+    const pause = await readRobotPause();
+    if (pause && pause.until > now) await chrome.alarms.create(CONTINUE_ALARM, { when: pause.until });
   }
   await patchStatus("gemini", (status) => ({
     running: false,
@@ -432,6 +477,21 @@ async function finish(state: SyncTabState, error?: string, closeTab = true): Pro
 function runReport(state: SyncTabState, finishedAt: number): GeminiRun {
   const { startedAt, fetched: read, failed, pageLoads, listLoads, inPage, switched } = state;
   return { startedAt, finishedAt, read, failed, pageLoads, listLoads, inPage, switched };
+}
+
+/** Records a chat's read in the failures map; returns whether it was already failing. */
+async function recordChatResult(id: string, ok: boolean): Promise<boolean> {
+  const [failures, index] = [await readFailures(), await readIndex()];
+  const wasFailing = failingSince(failures, index, id);
+  if (ok) delete failures[id];
+  else failures[id] = { updatedAt: index[id]?.updatedAt ?? null, count: (wasFailing ? failures[id]!.count : 0) + 1 };
+  if (ok && !wasFailing) return false;
+  await chrome.storage.local.set({ [FAILURES_KEY]: failures });
+  return wasFailing;
+}
+
+async function readFailures(): Promise<GeminiFailures> {
+  return ((await chrome.storage.local.get(FAILURES_KEY))[FAILURES_KEY] as GeminiFailures | undefined) ?? {};
 }
 
 async function robotPaused(): Promise<boolean> {
