@@ -59,6 +59,8 @@ export interface SyncResult {
   failed: number;
   /** Names of optional lists that couldn't be read; absent when none were missed. */
   incomplete?: string[];
+  /** Chats left for the next run (Gemini reads in short runs); absent when none. */
+  remaining?: number;
 }
 
 export interface SyncOptions {

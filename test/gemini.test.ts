@@ -8,6 +8,7 @@ import {
   listChats,
   nextListToken,
   normalizeGeminiConversation,
+  pauseMs,
   parseBatchResponse,
   rewriteSyncCall,
 } from "../src/providers/gemini.ts";
@@ -126,4 +127,10 @@ test("builds sync tab URLs", () => {
 test("detects a signed-in page by its XSRF token", () => {
   assert.equal(isSignedIn(`WIZ_global_data = {"SNlM0e": "token"}`), true);
   assert.equal(isSignedIn(`WIZ_global_data = {"cfb2h": "x"}`), false);
+});
+
+test("pauses vary between their bounds", () => {
+  assert.equal(pauseMs(2000, 4000, () => 0), 2000);
+  assert.equal(pauseMs(2000, 4000, () => 0.5), 3000);
+  assert.equal(pauseMs(2000, 4000, () => 0.999999), 3999);
 });

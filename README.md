@@ -168,7 +168,9 @@ in the screenshot above is an example.
 - **⚠ Sign in to …**: sign in on that site, then press **Sync**.
 - **⚠ Confirm you're not a robot on Gemini**: click **Open Gemini**, finish
   Google's check, then press **Sync**. It carries on where it left off.
-  Threadbase never answers these checks for you.
+  Until you do, automatic Gemini syncs wait (30 minutes, longer if the
+  check comes back) and then carry on by themselves. Threadbase never
+  answers these checks for you.
 
 ### 💾 Back up your chats
 
@@ -204,19 +206,25 @@ So instead it works alongside the page:
 
 ```mermaid
 flowchart LR
-    A["Background Gemini tab"] -->|"clicks the next chat<br/>in Gemini's sidebar"| B["Gemini page loads it"]
+    A["Background Gemini tab"] -->|"opens the next chat<br/>inside the page"| B["Gemini page loads it"]
     B -->|"Threadbase reads<br/>what the page loaded"| C["Saved"]
     C -->|"waits a few seconds,<br/>like a person reading"| A
 ```
 
 What this means for you:
 
-- 🐢 **The first sync is slow**: about 5 seconds per chat, so 100 chats take
-  roughly 10 minutes. After that, only new and changed chats are opened.
+- 🐢 **The first sync is slow**: about 5 seconds per chat. It reads 40 chats
+  at a time with a 10-minute break in between (the popup shows how many
+  are left), so a long history is read over a few hours without tripping
+  Google's robot check. After that, only new and changed chats are opened,
+  and the chat list is read only as far as there's something new.
+- 📏 **The popup shows how the last Gemini run went**: chats read, time,
+  and how many page loads it took.
 - 🗂️ **A Gemini tab is open while it syncs.** Leave it alone; it closes by
   itself when done.
-- 🤖 **Google may ask for a robot check.** The sync stops and shows you the
-  tab, and you finish the check yourself.
+- 🤖 **Google may ask for a robot check.** The sync stops, pauses automatic
+  syncs for a while, and (if you pressed Sync) shows you the tab, where you
+  finish the check yourself.
 - ⚡ **Chats you open yourself are saved instantly**, since the page loads
   them anyway.
 - 🔧 **Gemini is the most likely to break.** Its data is unlabeled lists of

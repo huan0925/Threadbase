@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { geminiQueue, mergeGeminiConversation } from "../src/gemini-backfill.ts";
+import { describeGeminiRun, geminiQueue, listPageChanged, mergeGeminiConversation, robotPauseMs } from "../src/gemini-backfill.ts";
 import type { NormalizedMessage, StoredConversation } from "../src/types.ts";
 
 const message = (sourceId: string, createdAt: number, role: NormalizedMessage["role"] = "user"): NormalizedMessage => ({
@@ -64,4 +64,34 @@ test("merges a partial page load into what was stored, in time order", () => {
   assert.equal(merged.updatedAt, 3000);
   assert.equal(mergeGeminiConversation(existing, incoming, "Renamed").title, "Renamed", "the list's title wins");
   assert.equal(mergeGeminiConversation(undefined, incoming, undefined).messages.length, 3);
+});
+
+test("pauses automatic syncs longer after each robot check in a row, up to 6 hours", () => {
+  const minutes = (strikes: number) => robotPauseMs(strikes) / 60_000;
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 20].map(minutes), [30, 60, 120, 240, 360, 360, 360]);
+});
+
+test("a list page has changes when a chat on it is new or updated since its last read", () => {
+  const known = new Map<string, number | null>([
+    ["c_read", 200],
+    ["c_failed", null],
+  ]);
+  const chat = (id: string, updatedAt: number | null) => ({ id, title: id, updatedAt });
+  assert.equal(listPageChanged([chat("c_read", 200)], known), false);
+  assert.equal(listPageChanged([chat("c_read", 200), chat("c_new", 300)], known), true);
+  assert.equal(listPageChanged([chat("c_read", 250)], known), true);
+  assert.equal(listPageChanged([chat("c_failed", 100)], known), true, "a chat never read whole");
+  assert.equal(listPageChanged([], known), false);
+});
+
+test("describes a Gemini run by what it read and the page loads it took", () => {
+  const run = { startedAt: 0, finishedAt: 200_000, read: 40, failed: 1, pageLoads: 6, listLoads: 2, inPage: 36, switched: 30 };
+  assert.equal(
+    describeGeminiRun(run),
+    "Last run: read 40 chats in 3 min 20 s, 6 page loads (2 for the list), 36 opened in the page (30 without a sidebar link), 1 failed.",
+  );
+  assert.equal(
+    describeGeminiRun({ ...run, read: 1, failed: 0, finishedAt: 9_000, pageLoads: 1, listLoads: 0, inPage: 0, switched: 0 }),
+    "Last run: read 1 chat in 9 s, 1 page load.",
+  );
 });

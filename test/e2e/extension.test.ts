@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -41,7 +42,17 @@ const fakeSites = {
   geminiRejectEnlarged: false,
   /** Page tokens the Gemini page's list calls asked for (null for the first page). */
   geminiListTokens: [] as (string | null)[],
+  /** How many chats the Gemini sidebar links to, from the top of the list. */
+  geminiSidebar: Infinity,
+  /** Whether the Gemini page opens a chat when its address is switched (a popstate), like the real router. */
+  geminiFollowsSwitch: true,
+  /** Gemini page loads (the app or a chat), counted by the server. */
+  geminiPageLoads: 0,
+  /** Holds Gemini's chat reads unanswered, like a page stuck behind a robot check. */
+  geminiStallReads: false,
 };
+/** Gemini reads held while geminiStallReads is on. */
+const stalledReads: ServerResponse[] = [];
 
 let server: Server;
 let context: BrowserContext;
@@ -61,13 +72,15 @@ before(async () => {
       const url = new URL(request.url ?? "/", `https://${request.headers.host}`);
       let body = "";
       for await (const chunk of request) body += chunk;
-      const reply =
+      const reply: Reply =
         url.hostname === "claude.ai"
           ? serveClaude(url)
           : url.hostname === "gemini.google.com"
             ? serveGemini(url, body, request.headers)
             : serveChatGPT(url, request.headers.authorization);
-      if ("text" in reply) {
+      if ("hang" in reply) {
+        stalledReads.push(response);
+      } else if ("text" in reply) {
         response.writeHead(200, { "content-type": "application/json" }).end(reply.text);
       } else if ("html" in reply) {
         response.writeHead(200, { "content-type": "text/html" }).end(reply.html);
@@ -108,7 +121,7 @@ after(async () => {
   server?.close();
 });
 
-type Reply = { html: string } | { text: string } | { status?: number; json?: unknown };
+type Reply = { html: string } | { text: string } | { hang: true } | { status?: number; json?: unknown };
 
 function serveChatGPT(url: URL, authorization: string | undefined): Reply {
   const authorized = authorization === "Bearer test-token";
@@ -196,6 +209,7 @@ function serveGemini(url: URL, body: string, headers: Record<string, string | st
       return { text: batchexecuteBody(rpcid, [null, next, items]) };
     }
     if (rpcid === "hNvQHb") {
+      if (fakeSites.geminiStallReads) return { hang: true };
       fakeSites.geminiPageSizes.push(args[1] as number);
       if (fakeSites.geminiRejectEnlarged && (args[1] as number) > 10) return reject();
       const chat = geminiChats.find((c) => c.id === args[0]);
@@ -203,10 +217,12 @@ function serveGemini(url: URL, body: string, headers: Record<string, string | st
     }
     return reject();
   }
+  if (url.pathname.startsWith("/app")) fakeSites.geminiPageLoads++;
+  const sidebar = geminiChats.slice(0, fakeSites.geminiSidebar);
   return {
     html: `<title>Gemini (fake)</title>
 <script>WIZ_global_data={"SNlM0e":"xsrf-test","cfb2h":"bl-test","FdrFJe":"-1"}</script>
-<nav id="chats">${geminiChats.map((c) => `<a href="/app/${c.id.slice(2)}">${c.title}</a>`).join("")}</nav>
+<nav id="chats">${sidebar.map((c) => `<a href="/app/${c.id.slice(2)}">${c.title}</a>`).join("")}</nav>
 <script>
   WIZ_global_data.SNlM0e = "xsrf-live";
   const url = (rpcid) => "/_/BardChatUi/data/batchexecute?rpcids=" + rpcid + "&rt=c";
@@ -234,6 +250,12 @@ function serveGemini(url: URL, body: string, headers: Record<string, string | st
     event.preventDefault();
     history.pushState({}, "", link.getAttribute("href"));
     read(link.getAttribute("href").split("/")[2]);
+  });
+  // Like the real router, it follows the address on popstate (back and forward).
+  addEventListener("popstate", () => {
+    if (!${fakeSites.geminiFollowsSwitch}) return;
+    const id = location.pathname.startsWith("/app/") ? location.pathname.split("/")[2] : null;
+    if (id) read(id);
   });
 </script>`,
   };
@@ -426,6 +448,8 @@ test("a full Gemini sync pages through the whole chat list", async () => {
     payload: [[geminiTurn("c_cccc3333dddd4444", "o1", "番茄炒蛋怎麼做？", "先炒蛋，再加番茄。", 1700000000)], null, null, []],
   });
   fakeSites.geminiListTokens = [];
+  // As if no sync had listed every chat yet (the first sync, or one cut short).
+  await worker.evaluate(() => chrome.storage.local.set({ "gemini:listedToEnd": false }));
   const popup = await openPopup();
   const before = await status("gemini");
   await popup.locator(".source-row", { hasText: "Gemini" }).locator("button").click();
@@ -434,6 +458,136 @@ test("a full Gemini sync pages through the whole chat list", async () => {
   assert.deepEqual(after.lastResult, { listed: 3, fetched: 1, failed: 0 }, "the chat on page 2 is found and read");
   assert.deepEqual(fakeSites.geminiListTokens, [null, "page-2"], "reloads for the next page, then stops");
   assert.deepEqual(await resultTitles(popup, "番茄"), ["舊的食譜"]);
+  assert.equal(await localValue("gemini:listedToEnd"), true);
+  await popup.close();
+});
+
+async function localValue(key: string): Promise<unknown> {
+  return worker.evaluate(async (k) => (await chrome.storage.local.get(k))[k], key);
+}
+
+async function syncGeminiFromPopup(popup: Page, timeoutMs = 40_000): Promise<Partial<SyncStatus>> {
+  const before = await status("gemini");
+  await popup.evaluate(() => chrome.runtime.sendMessage({ type: "start-sync", source: "gemini" }));
+  return waitForStatus("gemini", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running, timeoutMs);
+}
+
+function addGeminiChat(id: string, title: string, seconds: number, prompt: string, reply: string): void {
+  geminiChats.unshift({
+    id,
+    title,
+    updatedAt: [seconds, 0],
+    payload: [[geminiTurn(id, id.slice(2, 6), prompt, reply, seconds)], null, null, []],
+  });
+}
+
+test("a later full Gemini sync stops paging at the first page with nothing new", async () => {
+  fakeSites.geminiListTokens = [];
+  const popup = await openPopup();
+  const after = await syncGeminiFromPopup(popup);
+  assert.deepEqual(after.lastResult, { listed: 3, fetched: 0, failed: 0 });
+  assert.deepEqual(fakeSites.geminiListTokens, [null], "page 1 had nothing new, so page 2 isn't loaded");
+  await popup.close();
+});
+
+test("Gemini opens a chat the sidebar doesn't show without loading its page", async () => {
+  fakeSites.geminiSidebar = 0;
+  fakeSites.geminiPageLoads = 0;
+  addGeminiChat("c_ffff6666aaaa7777", "露營清單", 1792600000, "露營要帶什麼？", "帳篷、睡袋和頭燈。");
+  const popup = await openPopup();
+  const after = await syncGeminiFromPopup(popup);
+  assert.equal(after.lastResult?.fetched, 1);
+  // Page 1 had the new chat, so page 2 is listed too; then the chat opens in the page.
+  assert.equal(fakeSites.geminiPageLoads, 2, "only the two list pages were loaded");
+  const run = (await localValue("gemini:lastRun")) as Record<string, number>;
+  assert.deepEqual(
+    [run.read, run.pageLoads, run.listLoads, run.inPage, run.switched],
+    [1, 2, 2, 1, 1],
+  );
+  assert.deepEqual(await resultTitles(popup, "頭燈"), ["露營清單"]);
+  const row = popup.locator(".source-row", { hasText: "Gemini" });
+  await row.locator(".detail", { hasText: "Last run: read 1 chat" }).waitFor();
+  await popup.close();
+});
+
+test("when the page doesn't follow the switch, Gemini loads the chat's page instead", async () => {
+  fakeSites.geminiFollowsSwitch = false;
+  fakeSites.geminiPageLoads = 0;
+  addGeminiChat("c_gggg7777bbbb8888", "咖啡豆", 1792700000, "淺焙還是深焙？", "手沖可以先試淺焙。");
+  const popup = await openPopup();
+  const after = await syncGeminiFromPopup(popup, 60_000);
+  assert.equal(after.lastResult?.fetched, 1);
+  assert.equal(fakeSites.geminiPageLoads, 3, "two list pages, then the chat's page");
+  const run = (await localValue("gemini:lastRun")) as Record<string, number>;
+  assert.deepEqual([run.read, run.pageLoads, run.inPage, run.switched], [1, 3, 0, 0]);
+  assert.deepEqual(await resultTitles(popup, "淺焙"), ["咖啡豆"]);
+  fakeSites.geminiFollowsSwitch = true;
+  fakeSites.geminiSidebar = Infinity;
+  await popup.close();
+});
+
+test("Gemini reads in short runs and continues after a break", async () => {
+  await worker.evaluate(() => chrome.storage.local.set({ "gemini:runLimit": 1 }));
+  addGeminiChat("c_hhhh8888cccc9999", "跑步鞋", 1792800000, "跑步鞋多久換？", "大約跑 600 公里。");
+  addGeminiChat("c_iiii9999dddd0000", "書單", 1792900000, "推薦科幻小說？", "可以讀《三體》。");
+  const popup = await openPopup();
+  const first = await syncGeminiFromPopup(popup);
+  assert.equal(first.lastResult?.fetched, 1);
+  assert.equal(first.lastResult?.remaining, 1, "one chat left for the next run");
+  const row = popup.locator(".source-row", { hasText: "Gemini" });
+  await row.locator(".detail", { hasText: "1 more chat to read" }).waitFor();
+  const alarm = await worker.evaluate(() => chrome.alarms.get("gemini-continue"));
+  assert.ok(alarm && alarm.scheduledTime > Date.now() + 9 * 60_000, "continues about 10 minutes later");
+
+  // Let the break end now.
+  await worker.evaluate(() => chrome.alarms.create("gemini-continue", { when: Date.now() + 100 }));
+  const second = await waitForStatus("gemini", (s) => s.lastSuccessAt !== first.lastSuccessAt && !s.running);
+  assert.equal(second.lastResult?.fetched, 1);
+  assert.equal(second.lastResult?.remaining, undefined);
+  assert.deepEqual(await resultTitles(popup, "跑步鞋"), ["跑步鞋"]);
+  assert.deepEqual(await resultTitles(popup, "三體"), ["書單"]);
+  await worker.evaluate(() => chrome.storage.local.remove("gemini:runLimit"));
+  await popup.close();
+});
+
+test("after a robot check, automatic Gemini syncs wait, and the Sync button still runs", async () => {
+  fakeSites.geminiStallReads = true;
+  addGeminiChat("c_jjjj0000eeee1111", "多肉換盆", 1793000000, "多肉什麼時候換盆？", "春秋兩季最好。");
+  const popup = await openPopup();
+  await popup.evaluate(() => chrome.runtime.sendMessage({ type: "start-sync", source: "gemini" }));
+  // The sync tab waits on a chat Gemini doesn't answer; the watchdog finds it silent.
+  await waitForStatus("gemini", (s) => s.running === true && (s.total ?? 0) > 0);
+  await worker.evaluate(async () => {
+    const key = "status:gemini";
+    const stored = (await chrome.storage.local.get(key))[key] as object;
+    await chrome.storage.local.set({ [key]: { ...stored, heartbeatAt: 1 } });
+    await chrome.alarms.create("gemini-watchdog", { when: Date.now() + 100 });
+  });
+  await waitForStatus("gemini", (s) => s.error === "robot-check" && !s.running);
+  const pause = (await localValue("gemini:robotPause")) as { strikes: number; until: number };
+  assert.equal(pause.strikes, 1);
+  assert.ok(pause.until > Date.now() + 29 * 60_000, "automatic syncs wait about 30 minutes");
+  const alarm = await worker.evaluate(() => chrome.alarms.get("gemini-continue"));
+  assert.ok(alarm && Math.abs(alarm.scheduledTime - pause.until) < 1000, "and then continue by themselves");
+  await popup.locator(".source-row", { hasText: "Gemini" }).locator(".detail", { hasText: "Automatic syncs wait until" }).waitFor();
+
+  // Unstick the page and close the tab left open for the check.
+  fakeSites.geminiStallReads = false;
+  for (const response of stalledReads.splice(0)) response.writeHead(500).end();
+  for (const page of context.pages()) if (page.url().startsWith("https://gemini.google.com")) await page.close();
+
+  // An early continue does nothing while paused.
+  await worker.evaluate(() => chrome.alarms.create("gemini-continue", { when: Date.now() + 100 }));
+  await popup.waitForTimeout(2000);
+  assert.equal((await status("gemini")).running, false);
+  assert.ok(!context.pages().some((p) => p.url().startsWith("https://gemini.google.com")), "no sync tab opened");
+
+  // The user's own Sync runs at once, and a sync that gets through clears the pause.
+  const after = await syncGeminiFromPopup(popup);
+  assert.equal(after.error, null);
+  assert.equal(after.lastResult?.fetched, 1);
+  assert.equal(await localValue("gemini:robotPause"), undefined);
+  assert.deepEqual(await resultTitles(popup, "換盆"), ["多肉換盆"]);
   await popup.close();
 });
 

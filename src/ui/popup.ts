@@ -1,4 +1,5 @@
 import { countAll, countBySource, getConversation, recentSearchRecords } from "../db.ts";
+import { describeGeminiRun, LAST_RUN_KEY, ROBOT_PAUSE_KEY, type GeminiRun, type RobotPause } from "../gemini-backfill.ts";
 import { NOT_LOGGED_IN, readStatus, ROBOT_CHECK, sendToBackground, statusKey, type SyncStatus } from "../messages.ts";
 import { matchRecord, matchSnippet, parseQuery, type SearchMatch, type SearchRecord } from "../search.ts";
 import { AUTO_SYNC_CHOICES, AUTO_SYNC_KEY, readAutoSyncMinutes } from "../settings.ts";
@@ -138,12 +139,25 @@ async function fillSnippet(target: HTMLElement, match: SearchMatch): Promise<voi
 
 async function renderSources(): Promise<void> {
   const rows = await Promise.all(
-    SOURCES.map(async (source) => renderSourceRow(source, await readStatus(source), await countBySource(source))),
+    SOURCES.map(async (source) =>
+      renderSourceRow(source, await readStatus(source), await countBySource(source), source === "gemini" ? await readGeminiRun() : {}),
+    ),
   );
   sources.replaceChildren(...rows);
 }
 
-function renderSourceRow(source: SourceId, status: SyncStatus, count: number): HTMLElement {
+/** Gemini's last run and any pause after a robot check, shown under its row. */
+interface GeminiRunInfo {
+  run?: GeminiRun;
+  pause?: RobotPause;
+}
+
+async function readGeminiRun(): Promise<GeminiRunInfo> {
+  const stored = await chrome.storage.local.get([LAST_RUN_KEY, ROBOT_PAUSE_KEY]);
+  return { run: stored[LAST_RUN_KEY] as GeminiRun | undefined, pause: stored[ROBOT_PAUSE_KEY] as RobotPause | undefined };
+}
+
+function renderSourceRow(source: SourceId, status: SyncStatus, count: number, gemini: GeminiRunInfo): HTMLElement {
   const synced =
     status.lastSuccessAt !== null
       ? `${count.toLocaleString()} chat${count === 1 ? "" : "s"} · synced ${formatAgo(status.lastSuccessAt)}`
@@ -160,12 +174,15 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number): H
   let main: HTMLElement;
   let detail: string | null = null;
   let warning = false;
+  const pausedUntil = gemini.pause && gemini.pause.until > Date.now() ? gemini.pause.until : null;
   if (status.running) {
     const text = status.total > 0 ? `Syncing ${status.done}/${status.total}…` : "Checking for new chats…";
     main = el("span", { className: "status", title: text }, [text]);
   } else if (action) {
     main = el("span", { className: "status needs-you", title: action }, [`⚠ ${action}`]);
-    detail = synced;
+    detail = pausedUntil
+      ? `${synced}. Automatic syncs wait until ${new Date(pausedUntil).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`
+      : synced;
   } else if (status.error) {
     const text = `Sync failed: ${status.error}`;
     main = el("span", { className: "status error", title: text }, [text]);
@@ -174,11 +191,16 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number): H
     main = el("span", { className: "status", title: synced }, [synced]);
     // Lists the last sync couldn't read (say, ChatGPT's archived chats): never miss them silently.
     const missed = status.lastResult?.incomplete ?? [];
+    const remaining = status.lastResult?.remaining ?? 0;
     if (missed.length > 0) {
       detail = `Couldn't read ${joinNames(missed)} this time. They'll be retried on the next sync.`;
       warning = true;
+    } else if (remaining > 0) {
+      detail = `${remaining.toLocaleString()} more chat${remaining === 1 ? "" : "s"} to read; continuing in the background in about 10 minutes.`;
     }
   }
+  // How the last Gemini run went, so a slow sync can be measured.
+  const runLine = gemini.run && !status.running ? describeGeminiRun(gemini.run) : null;
 
   const button = action
     ? el("button", { className: "sync-button", onclick: () => void openSite(source) }, [`Open ${SOURCE_NAMES[source]}`])
@@ -197,6 +219,7 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number): H
     el("div", { className: "status-block" }, [
       main,
       ...(detail ? [el("span", { className: warning ? "detail warning" : "detail", title: detail }, [detail])] : []),
+      ...(runLine ? [el("span", { className: "detail run", title: runLine }, [runLine])] : []),
     ]),
     button,
   ]);

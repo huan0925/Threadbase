@@ -1,4 +1,4 @@
-import { sendToBackground, type GeminiInstruction } from "../messages.ts";
+import { sendToBackground, type GeminiInstruction, type GeminiOpened } from "../messages.ts";
 import {
   chatTurns,
   isSignedIn,
@@ -7,6 +7,7 @@ import {
   nextListToken,
   normalizeGeminiConversation,
   parseBatchResponse,
+  pauseMs,
   RPC_LIST_CHATS,
   RPC_READ_CHAT,
   SYNC_TAB_PARAM,
@@ -33,10 +34,20 @@ const LIST_PAGES_KEY = "threadbase:gemini-list-pages";
 const MAX_LIST_PAGES = 100;
 /**
  * Pauses before opening the next chat, so a sync reads at a person's pace:
- * longer before a full page load, which costs dozens of requests.
+ * longer before a full page load, which costs dozens of requests. They vary
+ * within these bounds rather than tick at a fixed rhythm.
  */
-const CLICK_PAUSE_MS = 3000;
-const LOAD_PAUSE_MS = 6000;
+const inPagePause = () => pauseMs(2000, 4000);
+const loadPause = () => pauseMs(5000, 8000);
+/**
+ * A chat the sidebar doesn't link to is first opened by switching the
+ * address in the page, which Gemini's router follows like a step back in
+ * history. If its read doesn't come in this long, the chat's page is loaded
+ * instead; after a few such misses (kept per tab, so per run), switching stops.
+ */
+const SWITCH_TIMEOUT_MS = 10_000;
+const SWITCH_MISSES_KEY = "threadbase:gemini-switch-misses";
+const MAX_SWITCH_MISSES = 2;
 
 /** The sync tab's mode ("enlarge" or "plain") this page was loaded with, if it's the sync tab. */
 const loadedMode = new URLSearchParams(location.search).get(SYNC_TAB_PARAM);
@@ -44,6 +55,8 @@ const readChats = new Set<string>();
 let listedAt = 0;
 /** The latest chat list's next-page token. */
 let listToken: string | null = null;
+/** Whether the latest list page holds chats to read, as the background judged it. */
+let listChanged: Promise<boolean> = Promise.resolve(true);
 /** Gemini refused a call Threadbase rewrote (larger pages or a list page). */
 let rewriteRefused = false;
 
@@ -65,7 +78,10 @@ function onCaptured(call: CapturedCall): void {
     if (rpcid === RPC_LIST_CHATS) {
       listedAt = Date.now();
       listToken = nextListToken(payload);
-      void sendToBackground({ type: "gemini-listed", chats: listChats(payload) }).catch(() => {});
+      listChanged = sendToBackground<{ changed: boolean } | null>({ type: "gemini-listed", chats: listChats(payload) }).then(
+        (reply) => reply?.changed ?? true,
+        () => true,
+      );
       continue;
     }
     // Each turn starts with [chatId, responseId], so the chat id needs no request body.
@@ -116,7 +132,7 @@ function chatLink(id: string): HTMLAnchorElement | null {
   ) ?? null;
 }
 
-async function capture(id: string): Promise<void> {
+async function capture(id: string, opened: GeminiOpened): Promise<void> {
   await waitFor(() => readChats.has(id) || rewriteRefused, CHAT_TIMEOUT_MS);
   return follow(
     await sendToBackground<GeminiInstruction>({
@@ -124,34 +140,63 @@ async function capture(id: string): Promise<void> {
       id,
       ok: readChats.has(id),
       enlargeFailed: rewriteRefused,
+      opened,
     }),
   );
 }
 
 /**
- * In a full sync, asks for the chat list's next page by reloading: the page's
- * own first list call then carries the token (see gemini-page.ts). Returns
- * false once the list is complete.
+ * Opens a chat the sidebar doesn't link to without loading a page: switches
+ * the address and lets Gemini's router follow it, as on a step back in
+ * history. Returns false if the chat's read didn't come in (nothing to undo:
+ * the caller loads the page at the new address).
  */
-async function loadNextListPage(): Promise<boolean> {
+async function switchTo(id: string, url: string): Promise<boolean> {
+  const target = new URL(url);
+  history.pushState(null, "", target.pathname + target.search);
+  window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+  await waitFor(() => readChats.has(id) || rewriteRefused, SWITCH_TIMEOUT_MS);
+  if (readChats.has(id) || rewriteRefused) return true;
+  sessionStorage.setItem(SWITCH_MISSES_KEY, String(switchMisses() + 1));
+  return false;
+}
+
+function switchMisses(): number {
+  return Number(sessionStorage.getItem(SWITCH_MISSES_KEY) ?? "0");
+}
+
+/**
+ * In a full sync, asks for the chat list's next page by reloading: the page's
+ * own first list call then carries the token (see gemini-page.ts). Stops at
+ * the list's end ("end") or, with `stopWhenUnchanged`, after a page with
+ * nothing to read, or when paging can't go on ("stopped").
+ */
+async function loadNextListPage(stopWhenUnchanged: boolean): Promise<"loading" | "end" | "stopped"> {
   const requested = JSON.parse(sessionStorage.getItem(LIST_PAGES_KEY) ?? "[]") as string[];
-  if (!listToken || rewriteRefused || requested.includes(listToken) || requested.length >= MAX_LIST_PAGES) {
+  const atEnd = listedAt > 0 && !rewriteRefused && !listToken;
+  const unchanged = stopWhenUnchanged && !(await listChanged);
+  if (atEnd || unchanged || !listToken || rewriteRefused || requested.includes(listToken) || requested.length >= MAX_LIST_PAGES) {
     sessionStorage.removeItem(LIST_PAGES_KEY);
     sessionStorage.removeItem(LIST_TOKEN_KEY);
-    return false;
+    return atEnd ? "end" : "stopped";
   }
   sessionStorage.setItem(LIST_PAGES_KEY, JSON.stringify([...requested, listToken]));
   sessionStorage.setItem(LIST_TOKEN_KEY, listToken);
-  await sleep(LOAD_PAUSE_MS);
+  await sleep(loadPause());
   location.reload();
-  return true;
+  return "loading";
 }
 
 async function follow(instruction: GeminiInstruction): Promise<void> {
   switch (instruction.action) {
-    case "list":
+    case "list": {
       await waitFor(() => listedAt > 0 || rewriteRefused, LIST_TIMEOUT_MS);
-      if (instruction.allPages && (await loadNextListPage())) return;
+      let reachedEnd = listedAt > 0 && !rewriteRefused && !listToken;
+      if (instruction.allPages) {
+        const paged = await loadNextListPage(instruction.stopWhenUnchanged);
+        if (paged === "loading") return;
+        reachedEnd = paged === "end";
+      }
       sessionStorage.removeItem(LIST_PAGES_KEY);
       sessionStorage.removeItem(LIST_TOKEN_KEY);
       return follow(
@@ -159,22 +204,30 @@ async function follow(instruction: GeminiInstruction): Promise<void> {
           type: "gemini-list-done",
           enlargeFailed: rewriteRefused,
           diagnosis: listedAt > 0 ? null : diagnosis(),
+          reachedEnd,
         }),
       );
+    }
     case "capture":
-      return capture(instruction.id);
+      return capture(instruction.id, "load");
     case "navigate": {
       // Opening the chat from the page's own chat list loads just that chat,
       // like a person clicking it; a full page load costs dozens of requests.
       // A different mode (enlarging turned off) only takes effect on a fresh load.
+      // Without a link, switching the address in the page usually does the same.
       const sameMode = new URL(instruction.url).searchParams.get(SYNC_TAB_PARAM) === loadedMode;
-      const link = instruction.id && sameMode ? chatLink(instruction.id) : null;
-      if (link && instruction.id) {
-        await sleep(CLICK_PAUSE_MS);
+      const id = sameMode ? instruction.id : null;
+      const link = id ? chatLink(id) : null;
+      if (id && link) {
+        await sleep(inPagePause());
         link.click();
-        return capture(instruction.id);
+        return capture(id, "click");
       }
-      await sleep(LOAD_PAUSE_MS);
+      if (id && switchMisses() < MAX_SWITCH_MISSES) {
+        await sleep(inPagePause());
+        if (await switchTo(id, instruction.url)) return capture(id, "switch");
+      }
+      await sleep(loadPause());
       location.assign(instruction.url);
       return;
     }

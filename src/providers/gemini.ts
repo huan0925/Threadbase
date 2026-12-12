@@ -46,6 +46,14 @@ type Json = unknown;
 /** One conversation turn from hNvQHb: a prompt, its reply candidates, a timestamp. */
 type Turn = Json[];
 
+/**
+ * A pause between `min` and `max` ms, so the sync tab's steps don't come at a
+ * machine's fixed rhythm.
+ */
+export function pauseMs(min: number, max: number, random: () => number = Math.random): number {
+  return Math.floor(min + random() * (max - min));
+}
+
 /** The page URL of a conversation, or of the app when no id is given, marked for the sync tab. */
 export function geminiSyncUrl(id: string | null, enlarge: boolean): string {
   const path = id ? `/app/${id.replace(/^c_/, "")}` : "/app";

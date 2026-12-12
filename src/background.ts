@@ -1,8 +1,10 @@
 import { patchStatus, serialized, updateStatus as update } from "./background-status.ts";
 import { knownUpdates, saveConversation } from "./db.ts";
 import {
+  CONTINUE_ALARM,
   WATCHDOG_ALARM,
   onGeminiCaptured,
+  onGeminiContinue,
   onGeminiListDone,
   onGeminiListed,
   onGeminiReady,
@@ -81,21 +83,21 @@ async function handle(request: BackgroundRequest, sender: chrome.runtime.Message
     case "gemini-ready":
       return onGeminiReady(sender.tab?.id, request.signedIn);
     case "gemini-listed":
-      await onGeminiListed(request.chats);
-      return null;
+      return onGeminiListed(request.chats);
     case "gemini-captured":
       await onGeminiCaptured(sender.tab?.id, request.conversation);
       return null;
     case "gemini-list-done":
-      return onGeminiListDone(sender.tab?.id, request.enlargeFailed, request.diagnosis);
+      return onGeminiListDone(sender.tab?.id, request.enlargeFailed, request.diagnosis, request.reachedEnd);
     case "gemini-step-done":
-      return onGeminiStepDone(sender.tab?.id, request.id, request.ok, request.enlargeFailed);
+      return onGeminiStepDone(sender.tab?.id, request.id, request.ok, request.enlargeFailed, request.opened);
   }
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => void onGeminiTabRemoved(tabId));
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === WATCHDOG_ALARM) void onGeminiWatchdog();
+  if (alarm.name === CONTINUE_ALARM) void onGeminiContinue();
   if (alarm.name === AUTO_SYNC_ALARM) void runScheduledSync();
 });
 

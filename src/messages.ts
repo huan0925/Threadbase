@@ -18,16 +18,22 @@ export type BackgroundRequest =
   | { type: "gemini-listed"; chats: ConversationSummary[] }
   /** The page read a chat. */
   | { type: "gemini-captured"; conversation: NormalizedConversation }
-  /** The sync tab finished listing chats. */
-  | { type: "gemini-list-done"; enlargeFailed: boolean; diagnosis: string | null }
+  /** The sync tab finished listing chats; `reachedEnd` when it read the list's last page. */
+  | { type: "gemini-list-done"; enlargeFailed: boolean; diagnosis: string | null; reachedEnd: boolean }
   /** The sync tab finished (or gave up) reading a chat. */
-  | { type: "gemini-step-done"; id: string; ok: boolean; enlargeFailed: boolean };
+  | { type: "gemini-step-done"; id: string; ok: boolean; enlargeFailed: boolean; opened: GeminiOpened };
+
+/** How the sync tab opened a chat: its sidebar link, switching the address in the page, or loading its page. */
+export type GeminiOpened = "click" | "switch" | "load";
 
 /** What a Gemini tab should do next. */
 export type GeminiInstruction =
   | { action: "none" }
-  /** Let the page list chats; with `allPages`, page through the whole list. */
-  | { action: "list"; allPages: boolean }
+  /**
+   * Let the page list chats; with `allPages`, page through the list, to its
+   * end or, with `stopWhenUnchanged`, until a page holds no chat to read.
+   */
+  | { action: "list"; allPages: boolean; stopWhenUnchanged: boolean }
   | { action: "capture"; id: string }
   /** Open a chat (`id`) or the chat list (null): in the page when it links to it, else by loading `url`. */
   | { action: "navigate"; url: string; id: string | null }
