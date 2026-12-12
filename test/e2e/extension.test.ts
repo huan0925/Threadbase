@@ -518,8 +518,13 @@ test("ChatGPT archived chats and chats in Projects become searchable, each saved
         const open = indexedDB.open("threadbase");
         open.onerror = () => reject(open.error);
         open.onsuccess = () => {
-          const all = open.result.transaction("conversations").objectStore("conversations").getAllKeys();
-          all.onsuccess = () => resolve(all.result.filter((key) => String(key).startsWith("chatgpt:")).length);
+          const db = open.result;
+          const all = db.transaction("conversations").objectStore("conversations").getAllKeys();
+          all.onsuccess = () => {
+            // An open connection would block a later test from deleting the database.
+            db.close();
+            resolve(all.result.filter((key) => String(key).startsWith("chatgpt:")).length);
+          };
         };
       }),
   );
