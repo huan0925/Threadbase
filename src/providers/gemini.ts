@@ -42,6 +42,48 @@ export const SYNC_TAB_PARAM = "threadbase";
  */
 export const LIST_TOKEN_KEY = "threadbase:gemini-list-token";
 
+/**
+ * sessionStorage key holding the older page of the open chat's turns for the
+ * sync tab's next load ({ id, token }, a TurnsPage). Like the chat list, the
+ * page only asks for older turns when the chat is scrolled up, so the sync tab
+ * loads the chat again and the page's own first read call asks for that page.
+ */
+export const TURNS_PAGE_KEY = "threadbase:gemini-turns-page";
+
+/** Pages of turns read at most per chat (about 5,000 turns with enlarged pages). */
+export const MAX_TURN_PAGES = 50;
+
+/** An older page of a chat's turns, to be read on the sync tab's next load. */
+export interface TurnsPage {
+  id: string;
+  token: string;
+}
+
+/** The older-page tokens followed so far for one chat in the sync tab. */
+export interface TurnsProgress {
+  id: string;
+  tokens: string[];
+}
+
+export type TurnsPlan =
+  | { action: "done" }
+  | { action: "load"; progress: TurnsProgress }
+  /**
+   * Older turns remain, or may, but won't be read: the token repeated, the page
+   * limit was reached, or a full page came without a token (so the token may
+   * have moved).
+   */
+  | { action: "stop"; reason: "repeat" | "limit" | "unconfirmed" };
+
+/** A JSON value kept in sessionStorage (shared by the page and content script worlds), or null. */
+export function readSessionJson<T>(key: string): T | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(key) ?? "null") as T | null;
+  } catch {
+    return null;
+  }
+}
+
 type Json = unknown;
 /** One conversation turn from hNvQHb: a prompt, its reply candidates, a timestamp. */
 type Turn = Json[];
@@ -75,8 +117,8 @@ export function argsByRpc(body: string): Map<string, Json[]> {
  */
 export function rewriteSyncCall(
   body: string,
-  options: { enlarge: boolean; listToken: string | null },
-): { body: string; usedListToken: boolean } | null {
+  options: { enlarge: boolean; listToken: string | null; turnsPage?: TurnsPage | null },
+): { body: string; usedListToken: boolean; usedTurnsToken: boolean } | null {
   const form = new URLSearchParams(body);
   let freq: Json;
   try {
@@ -86,6 +128,8 @@ export function rewriteSyncCall(
   }
   let changed = false;
   let usedListToken = false;
+  let usedTurnsToken = false;
+  const { turnsPage } = options;
   for (const call of arrayAt(freq, 0)) {
     if (!Array.isArray(call) || typeof call[1] !== "string") continue;
     const sizeIndex = call[0] === RPC_LIST_CHATS ? 0 : call[0] === RPC_READ_CHAT ? 1 : -1;
@@ -101,13 +145,52 @@ export function rewriteSyncCall(
       usedListToken = true;
       callChanged = true;
     }
+    if (
+      call[0] === RPC_READ_CHAT &&
+      turnsPage &&
+      !usedTurnsToken &&
+      sameChat(args[0], turnsPage.id) &&
+      (args[2] === null || args[2] === undefined)
+    ) {
+      args[2] = turnsPage.token;
+      usedTurnsToken = true;
+      callChanged = true;
+    }
     if (!callChanged) continue;
     call[1] = JSON.stringify(args);
     changed = true;
   }
   if (!changed) return null;
   form.set("f.req", JSON.stringify(freq));
-  return { body: form.toString(), usedListToken };
+  return { body: form.toString(), usedListToken, usedTurnsToken };
+}
+
+/** Whether a read call's chat id names the same chat as `id` (ids appear with and without "c_"). */
+function sameChat(value: Json, id: string): boolean {
+  return typeof value === "string" && value.replace(/^c_/, "") === id.replace(/^c_/, "");
+}
+
+/** The token for the chat's older turns, or null when the response holds the oldest. */
+export function nextTurnsToken(payload: Json): string | null {
+  const token = at(payload, 1);
+  return typeof token === "string" && token ? token : null;
+}
+
+/**
+ * Whether to load an older page of a chat's turns after reading one whose
+ * response carried `token`, and held as many turns as were asked for (`full`).
+ * A repeated token (the page didn't move) or the page limit stops paging with
+ * older turns unread. So does a full page without a token: older turns may
+ * remain behind a token that isn't where it's read from, and saying so beats
+ * missing them silently. (A chat of exactly a page's length is then retried.)
+ */
+export function planTurnsPage(progress: TurnsProgress, page: { token: string | null; full: boolean }): TurnsPlan {
+  const { token } = page;
+  if (token === null) return page.full ? { action: "stop", reason: "unconfirmed" } : { action: "done" };
+  if (progress.tokens.includes(token)) return { action: "stop", reason: "repeat" };
+  // The first page needed no token, so `tokens.length + 1` pages have been read.
+  if (progress.tokens.length + 1 >= MAX_TURN_PAGES) return { action: "stop", reason: "limit" };
+  return { action: "load", progress: { id: progress.id, tokens: [...progress.tokens, token] } };
 }
 
 /** The token for the chat list's next page, or null on the last page. */
@@ -123,7 +206,7 @@ export function listChats(payload: Json): ConversationSummary[] {
     .filter((summary): summary is ConversationSummary => summary !== null);
 }
 
-/** Turns in an hNvQHb payload: [[turn, …], nextPageToken, …]. */
+/** Turns in an hNvQHb payload: [[turn, …], nextPageToken, …], newest first. */
 export function chatTurns(payload: Json): Turn[] {
   return arrayAt(payload, 0) as Turn[];
 }
@@ -180,9 +263,17 @@ export function toSummary(chat: Json): ConversationSummary | null {
  * where a candidate is [candidateId, [replyText, …], …] and previousTurnRef is
  * [chatId, responseId, candidateId] of the turn before it, naming the reply
  * candidate the user kept. Only that candidate is stored, as one linear thread.
+ *
+ * For an older page of turns, the newest turn's "next" turn is on the newer
+ * page; `newerKeptId` carries the candidate id that turn said was kept.
  */
-export function normalizeGeminiConversation(id: string, title: string, turns: Turn[]): NormalizedConversation {
-  const ordered = [...turns].sort((a, b) => (toTimestamp(at(a, 4)) ?? 0) - (toTimestamp(at(b, 4)) ?? 0));
+export function normalizeGeminiConversation(
+  id: string,
+  title: string,
+  turns: Turn[],
+  newerKeptId: string | null = null,
+): NormalizedConversation {
+  const ordered = oldestFirst(turns);
   const messages: NormalizedMessage[] = [];
   let parentId: string | null = null;
 
@@ -205,7 +296,7 @@ export function normalizeGeminiConversation(id: string, title: string, turns: Tu
     }
 
     const candidates = arrayAt(turn, 3, 0);
-    const keptId = at(ordered[index + 1], 1, 2);
+    const keptId = index + 1 < ordered.length ? at(ordered[index + 1], 1, 2) : newerKeptId;
     const kept = candidates.find((c) => at(c, 0) === keptId) ?? candidates[0];
     const reply = at(kept, 1, 0);
     if (typeof reply === "string" && reply.trim()) {
@@ -228,6 +319,23 @@ export function normalizeGeminiConversation(id: string, title: string, turns: Tu
     activeLeafSourceId: null,
     messages,
   };
+}
+
+/** The candidate id the oldest of `turns` says was kept for the turn before it (on an older page). */
+export function keptIdBefore(turns: Turn[]): string | null {
+  const oldest = oldestFirst(turns)[0];
+  const kept = at(oldest, 1, 2);
+  return typeof kept === "string" ? kept : null;
+}
+
+function oldestFirst(turns: Turn[]): Turn[] {
+  return [...turns].sort((a, b) => (toTimestamp(at(a, 4)) ?? 0) - (toTimestamp(at(b, 4)) ?? 0));
+}
+
+/** The turn count a read call (hNvQHb) in a request body asks for, if it has one. */
+export function requestedTurns(body: string): number | null {
+  const count = argsByRpc(body).get(RPC_READ_CHAT)?.[1];
+  return typeof count === "number" ? count : null;
 }
 
 /** Google's [seconds, nanoseconds] timestamp as epoch milliseconds. */

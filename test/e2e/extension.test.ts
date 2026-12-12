@@ -41,6 +41,10 @@ const fakeSites = {
   geminiRejectEnlarged: false,
   /** Page tokens the Gemini page's list calls asked for (null for the first page). */
   geminiListTokens: [] as (string | null)[],
+  /** Older-page tokens the Gemini page's read calls asked for, by chat id (null for the newest page). */
+  geminiTurnTokens: {} as Record<string, (string | null)[]>,
+  /** Makes Gemini refuse read calls for an older page of turns. */
+  geminiRejectTurnPages: false,
 };
 
 let server: Server;
@@ -196,10 +200,20 @@ function serveGemini(url: URL, body: string, headers: Record<string, string | st
       return { text: batchexecuteBody(rpcid, [null, next, items]) };
     }
     if (rpcid === "hNvQHb") {
-      fakeSites.geminiPageSizes.push(args[1] as number);
-      if (fakeSites.geminiRejectEnlarged && (args[1] as number) > 10) return reject();
+      const count = args[1] as number;
+      const token = (args[2] as string | null) ?? null;
+      fakeSites.geminiPageSizes.push(count);
+      if (fakeSites.geminiRejectEnlarged && count > 10) return reject();
       const chat = geminiChats.find((c) => c.id === args[0]);
-      return chat ? { text: batchexecuteBody(rpcid, chat.payload) } : reject();
+      if (!chat) return reject();
+      (fakeSites.geminiTurnTokens[chat.id] ??= []).push(token);
+      if (token && fakeSites.geminiRejectTurnPages) return reject();
+      // Like a real server, turns come newest first in pages, capped (here at 3 turns) whatever the count.
+      const [turns, ...rest] = chat.payload as [unknown[], ...unknown[]];
+      const offset = token ? Number(token.replace("turns-", "")) : 0;
+      const end = offset + Math.min(count, 3);
+      const next = end < turns.length ? `turns-${end}` : null;
+      return { text: batchexecuteBody(rpcid, [turns.slice(offset, end), next, ...rest.slice(1)]) };
     }
     return reject();
   }
@@ -434,6 +448,65 @@ test("a full Gemini sync pages through the whole chat list", async () => {
   assert.deepEqual(after.lastResult, { listed: 3, fetched: 1, failed: 0 }, "the chat on page 2 is found and read");
   assert.deepEqual(fakeSites.geminiListTokens, [null, "page-2"], "reloads for the next page, then stops");
   assert.deepEqual(await resultTitles(popup, "番茄"), ["舊的食譜"]);
+  await popup.close();
+});
+
+/** A chat of `count` turns, newest first; turn 4 has two replies, and turn 5 says the user kept the second. */
+function longGeminiChat(id: string, topic: string, count: number): unknown {
+  const turns = Array.from({ length: count }, (_, i) => {
+    const n = i + 1;
+    const candidates = n === 4 ? [[`rc_${topic}4a`, [`${topic}第4輪A版`]], [`rc_${topic}4b`, [`${topic}第4輪B版`]]] : [[`rc_${topic}${n}`, [`${topic}第${n}輪回答`]]];
+    const previous = n === 1 ? null : [id, `r_${topic}${n - 1}`, n === 5 ? `rc_${topic}4b` : `rc_${topic}${n - 1}`];
+    return [[id, `r_${topic}${n}`], previous, [[`${topic}第${n}輪提問`]], [candidates], [1792600000 + n * 60, 0]];
+  });
+  return [turns.reverse(), null, null, []];
+}
+
+test("a Gemini chat longer than one page of turns is read whole", async () => {
+  // An earlier test turned larger pages off; this one reads with them on, like most syncs.
+  fakeSites.geminiRejectEnlarged = false;
+  await worker.evaluate(() => chrome.storage.local.set({ "gemini:enlarge": true }));
+  geminiChats.unshift({ id: "c_eeee5555ffff6666", title: "長篇小說", updatedAt: [1792600500, 0], payload: longGeminiChat("c_eeee5555ffff6666", "小說", 7) });
+  const popup = await openPopup();
+  const before = await status("gemini");
+  await popup.locator(".source-row", { hasText: "Gemini" }).locator("button").click();
+
+  const after = await waitForStatus("gemini", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running, 60_000);
+  assert.deepEqual(after.lastResult, { listed: 4, fetched: 1, failed: 0 }, "read whole, nothing reported missing");
+  assert.deepEqual(fakeSites.geminiTurnTokens["c_eeee5555ffff6666"], [null, "turns-3", "turns-6"], "two older pages");
+  assert.ok(fakeSites.geminiPageSizes.slice(-3).every((size) => size === 100), "older pages keep the larger page size");
+  assert.deepEqual(await resultTitles(popup, "小說第1輪提問"), ["長篇小說"], "the oldest turn is searchable");
+  assert.deepEqual(await resultTitles(popup, "小說第7輪回答"), ["長篇小說"], "the newest too");
+  assert.deepEqual(await resultTitles(popup, "小說第4輪B版"), ["長篇小說"], "the kept reply across a page boundary");
+  assert.deepEqual(await resultTitles(popup, "小說第4輪A版"), [], "not the reply the user discarded");
+  await popup.close();
+});
+
+test("when a Gemini chat's older turns can't be read, the popup says so and the next sync retries", async () => {
+  geminiChats.unshift({ id: "c_ffff6666aaaa7777", title: "旅行計畫", updatedAt: [1792700000, 0], payload: longGeminiChat("c_ffff6666aaaa7777", "旅行", 5) });
+  fakeSites.geminiRejectTurnPages = true;
+  const popup = await openPopup();
+  const row = popup.locator(".source-row", { hasText: "Gemini" });
+  let before = await status("gemini");
+  await row.locator("button").click();
+
+  let after = await waitForStatus("gemini", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running, 60_000);
+  assert.deepEqual(after.lastResult, { listed: 5, fetched: 1, failed: 0, incomplete: ["the older turns of 1 long chat"] });
+  await popup.reload();
+  await assert.doesNotReject(
+    popup.locator(".source-row", { hasText: "Gemini" }).getByText("Couldn't read the older turns of 1 long chat this time.").waitFor(),
+  );
+  assert.deepEqual(await resultTitles(popup, "旅行第5輪回答"), ["旅行計畫"], "the newest page is kept");
+  assert.deepEqual(await resultTitles(popup, "旅行第1輪提問"), []);
+  const enlarge = await worker.evaluate(async () => (await chrome.storage.local.get("gemini:enlarge"))["gemini:enlarge"]);
+  assert.notEqual(enlarge, false, "a refused older page doesn't turn off larger pages");
+
+  fakeSites.geminiRejectTurnPages = false;
+  before = after;
+  await popup.locator(".source-row", { hasText: "Gemini" }).locator("button").click();
+  after = await waitForStatus("gemini", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running, 60_000);
+  assert.deepEqual(after.lastResult, { listed: 5, fetched: 1, failed: 0 }, "the incomplete chat is read again");
+  assert.deepEqual(await resultTitles(popup, "旅行第1輪提問"), ["旅行計畫"]);
   await popup.close();
 });
 

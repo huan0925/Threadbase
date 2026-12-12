@@ -15,6 +15,11 @@ the README roadmap) as they ship.
       Download a `.json` backup (or Markdown to read), and import it again.
       Import adds missing chats and keeps the newer copy of each.
 - [x] **Fast search for large histories** (v0.7.0).
+- [x] **Gemini chats with more than 100 turns** (unreleased). The sync tab
+      reads older pages of turns by loading the chat again with the page's
+      own next-page token. If older turns can't be read, the popup says so
+      and the next sync retries. Waiting on a real-account check: the token's
+      position was mapped from recordings, not confirmed on a live chat.
 - [x] **ChatGPT archived chats and chats in your own Projects** (v0.8.0).
       If either can't be read, the rest still syncs and the popup says so.
       Checked on a real account: both show up in search.
@@ -43,8 +48,6 @@ the README roadmap) as they ship.
       of about 10,500 chats with no error, and finding the rest through
       ChatGPT's own search. Unverified here; worth checking with a large
       account.
-- [ ] Gemini chats with more than 100 turns (only the first page of turns is
-      saved).
 - [ ] Images and attachments (all services save text only).
 
 ## Later

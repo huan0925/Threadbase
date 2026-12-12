@@ -1,5 +1,5 @@
 import { patchStatus, serialized } from "./background-status.ts";
-import { getConversation, knownUpdates, saveConversation } from "./db.ts";
+import { getConversation, knownUpdates, saveConversation, setListedUpdatedAt } from "./db.ts";
 import { NOT_LOGGED_IN, readStatus, ROBOT_CHECK, type GeminiInstruction } from "./messages.ts";
 import { geminiSyncUrl } from "./providers/gemini.ts";
 import { decideSyncMode } from "./schedule.ts";
@@ -30,6 +30,8 @@ interface SyncTabState {
   failed: number;
   /** Consecutive chats that didn't load; several in a row mean Gemini stopped answering. */
   failedInARow: number;
+  /** Chats read with older turns left unread (absent in states saved by earlier versions). */
+  partial?: number;
   /** A scheduled sync: never brings its tab forward, even to sign in or pass a robot check. */
   quiet: boolean;
 }
@@ -86,6 +88,11 @@ export function mergeGeminiConversation(
   };
 }
 
+/** How the popup names chats whose older turns couldn't be read ("Couldn't read {name} this time."). */
+export function olderTurnsMissedLabel(count: number): string {
+  return `the older turns of ${count} long chat${count === 1 ? "" : "s"}`;
+}
+
 // ---- Messages from Gemini tabs ---------------------------------------------------
 
 export function onGeminiReady(tabId: number | undefined, signedIn: boolean): Promise<GeminiInstruction> {
@@ -124,16 +131,14 @@ export function onGeminiListed(chats: ConversationSummary[]): Promise<void> {
   });
 }
 
-export function onGeminiCaptured(tabId: number | undefined, conversation: NormalizedConversation): Promise<void> {
+export function onGeminiCaptured(conversation: NormalizedConversation): Promise<void> {
   return serialized(async () => {
-    // The sync tab reads whole chats (enlarged); a user's tab may hold only the latest turns.
-    const complete = (await readState())?.tabId === tabId;
+    // A load may hold only some of a chat's turns, so a capture never counts as up to
+    // date with the list; the sync tab records that once every page was read (onGeminiStepDone).
     const listed = (await readIndex())[conversation.sourceId];
     const existing = await getConversation(conversationKey("gemini", conversation.sourceId));
     const merged = mergeGeminiConversation(existing, conversation, listed?.title);
-    // Only a read by the sync tab (whole chat) counts as up to date with the list.
-    const listedUpdatedAt = complete ? (listed?.updatedAt ?? null) : (existing?.listedUpdatedAt ?? null);
-    await saveConversation(merged, listedUpdatedAt);
+    await saveConversation(merged, existing?.listedUpdatedAt ?? null);
   });
 }
 
@@ -167,6 +172,7 @@ export function onGeminiStepDone(
   id: string,
   ok: boolean,
   enlargeFailed: boolean,
+  partial: boolean,
 ): Promise<GeminiInstruction> {
   return serialized(async () => {
     const state = await readState();
@@ -175,8 +181,11 @@ export function onGeminiStepDone(
       await chrome.storage.local.set({ [ENLARGE_KEY]: false });
       return { action: "navigate", url: geminiSyncUrl(id, false), id };
     }
+    // Whole: up to date with the list. Partial chats keep their old mark, so the next sync reads them again.
+    if (ok && !partial) await setListedUpdatedAt(conversationKey("gemini", id), (await readIndex())[id]?.updatedAt ?? null);
     const next: SyncTabState = {
       ...state,
+      partial: (state.partial ?? 0) + (ok && partial ? 1 : 0),
       index: state.index + 1,
       fetched: state.fetched + (ok ? 1 : 0),
       failed: state.failed + (ok ? 0 : 1),
@@ -263,7 +272,12 @@ async function finish(state: SyncTabState, error?: string, closeTab = true): Pro
     running: false,
     heartbeatAt: null,
     error: error ?? null,
-    lastResult: { listed: state.listed, fetched: state.fetched, failed: state.failed },
+    lastResult: {
+      listed: state.listed,
+      fetched: state.fetched,
+      failed: state.failed,
+      ...(state.partial ? { incomplete: [olderTurnsMissedLabel(state.partial)] } : {}),
+    },
     lastSuccessAt: error ? status.lastSuccessAt : Date.now(),
   }));
   if (closeTab) {

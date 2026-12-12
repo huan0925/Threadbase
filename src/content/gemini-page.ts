@@ -8,14 +8,25 @@
  *
  * In a tab Threadbase opened to sync (marked ?threadbase=…), it also rewrites
  * those calls: larger page sizes (?threadbase=enlarge), and the chat list's
- * next page when the content script left a token for this load.
+ * next page or the open chat's older turns when the content script left a
+ * token for this load.
  *
  * The page's transport isn't documented, so calls are recognized by URL
  * (rpcids), and both XMLHttpRequest and fetch are watched, whatever the body
  * and response types.
  */
 
-import { LIST_TOKEN_KEY, rewriteSyncCall, RPC_LIST_CHATS, RPC_READ_CHAT, SYNC_TAB_PARAM } from "../providers/gemini.ts";
+import {
+  LIST_TOKEN_KEY,
+  readSessionJson,
+  requestedTurns,
+  rewriteSyncCall,
+  RPC_LIST_CHATS,
+  RPC_READ_CHAT,
+  SYNC_TAB_PARAM,
+  TURNS_PAGE_KEY,
+  type TurnsPage,
+} from "../providers/gemini.ts";
 import {
   BRIDGE_SOURCE,
   isBridgeMessage,
@@ -49,8 +60,19 @@ function chatRpcs(url: URL): string[] | null {
   return rpcids;
 }
 
-function publish(rpcids: string[], text: string, modified: boolean): void {
-  const call: CapturedCall = { source: BRIDGE_SOURCE, type: "captured", rpcids, text, modified };
+/** How Threadbase changed a call: not at all (null), or whether it asked for an older page of turns. */
+type Rewrite = { body: string; turnsPage: boolean } | null;
+
+function publish(rpcids: string[], text: string, sent: unknown, rewritten: Rewrite): void {
+  const call: CapturedCall = {
+    source: BRIDGE_SOURCE,
+    type: "captured",
+    rpcids,
+    text,
+    modified: rewritten !== null,
+    turnsPage: rewritten?.turnsPage ?? false,
+    requestedTurns: requestedTurns(rewritten?.body ?? bodyText(sent) ?? ""),
+  };
   captured.push(call);
   if (captured.length > 50) captured.shift();
   stats.captured++;
@@ -63,16 +85,22 @@ function fail(error: unknown): void {
   noteStats();
 }
 
+function bodyText(body: unknown): string | null {
+  return typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : null;
+}
+
 /** The rewritten body for the sync tab, or null to send the page's body unchanged. */
-function rewrite(body: unknown): string | null {
+function rewrite(body: unknown): Rewrite {
   if (SYNC_MODE === null) return null;
-  const text = typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : null;
+  const text = bodyText(body);
   if (text === null) return null;
   const listToken = sessionStorage.getItem(LIST_TOKEN_KEY);
-  const rewritten = rewriteSyncCall(text, { enlarge: SYNC_MODE === "enlarge", listToken });
-  // The token is for this load's first list call only.
+  const turnsPage = readSessionJson<TurnsPage>(TURNS_PAGE_KEY);
+  const rewritten = rewriteSyncCall(text, { enlarge: SYNC_MODE === "enlarge", listToken, turnsPage });
+  // Each token is for this load's first matching call only.
   if (rewritten?.usedListToken) sessionStorage.removeItem(LIST_TOKEN_KEY);
-  return rewritten?.body ?? null;
+  if (rewritten?.usedTurnsToken) sessionStorage.removeItem(TURNS_PAGE_KEY);
+  return rewritten ? { body: rewritten.body, turnsPage: rewritten.usedTurnsToken } : null;
 }
 
 async function xhrText(xhr: XMLHttpRequest): Promise<string> {
@@ -106,9 +134,9 @@ XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body?: Document 
   const rewritten = rewrite(body);
   this.addEventListener("loadend", () => {
     if (this.status !== 200) return fail(`HTTP ${this.status}`);
-    xhrText(this).then((text) => publish(rpcids, text, rewritten !== null), fail);
+    xhrText(this).then((text) => publish(rpcids, text, body, rewritten), fail);
   });
-  return send.call(this, rewritten ?? body);
+  return send.call(this, rewritten?.body ?? body);
 };
 
 const pageFetch = window.fetch;
@@ -117,17 +145,19 @@ window.fetch = async function (input: RequestInfo | URL, init?: RequestInit) {
   const rpcids = chatRpcs(url);
   if (!rpcids) return pageFetch.call(this, input, init);
 
-  let rewritten: string | null = null;
+  let rewritten: Rewrite = null;
+  let sent: unknown = null;
   try {
-    rewritten = rewrite(init?.body ?? (input instanceof Request ? await input.clone().text() : null));
+    sent = init?.body ?? (input instanceof Request ? await input.clone().text() : null);
+    rewritten = rewrite(sent);
   } catch (error) {
     fail(error);
   }
   let request = input;
   let options = init;
   if (rewritten !== null) {
-    if (input instanceof Request) request = new Request(input, { body: rewritten });
-    else options = { ...init, body: rewritten };
+    if (input instanceof Request) request = new Request(input, { body: rewritten.body });
+    else options = { ...init, body: rewritten.body };
   }
   const response = await pageFetch.call(this, request, options);
   if (!response.ok) {
@@ -137,7 +167,7 @@ window.fetch = async function (input: RequestInfo | URL, init?: RequestInit) {
   response
     .clone()
     .text()
-    .then((text) => publish(rpcids, text, rewritten !== null), fail);
+    .then((text) => publish(rpcids, text, sent, rewritten), fail);
   return response;
 };
 

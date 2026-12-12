@@ -5,10 +5,15 @@ import {
   chatTurns,
   geminiSyncUrl,
   isSignedIn,
+  keptIdBefore,
   listChats,
+  MAX_TURN_PAGES,
   nextListToken,
+  nextTurnsToken,
   normalizeGeminiConversation,
   parseBatchResponse,
+  planTurnsPage,
+  requestedTurns,
   rewriteSyncCall,
 } from "../src/providers/gemini.ts";
 import { batchexecuteBody, fixture } from "./helpers.ts";
@@ -126,4 +131,59 @@ test("builds sync tab URLs", () => {
 test("detects a signed-in page by its XSRF token", () => {
   assert.equal(isSignedIn(`WIZ_global_data = {"SNlM0e": "token"}`), true);
   assert.equal(isSignedIn(`WIZ_global_data = {"cfb2h": "x"}`), false);
+});
+
+test("reads the turns' next-page token", () => {
+  assert.equal(nextTurnsToken([[], "older-1", null]), "older-1");
+  assert.equal(nextTurnsToken(chat), null, "the fixture is a whole chat");
+  assert.equal(nextTurnsToken([[], ""]), null);
+  assert.equal(nextTurnsToken(null), null);
+});
+
+test("plans the next page of a chat's turns", () => {
+  const start = { id: "c_1", tokens: [] as string[] };
+  const page = (token: string | null, full = true) => ({ token, full });
+  assert.deepEqual(planTurnsPage(start, page(null, false)), { action: "done" });
+  assert.deepEqual(planTurnsPage(start, page("t1")), { action: "load", progress: { id: "c_1", tokens: ["t1"] } });
+  assert.deepEqual(planTurnsPage({ id: "c_1", tokens: ["t1", "t2"] }, page("t1")), { action: "stop", reason: "repeat" });
+  const full = { id: "c_1", tokens: Array.from({ length: MAX_TURN_PAGES - 1 }, (_, i) => `t${i}`) };
+  assert.deepEqual(planTurnsPage(full, page("next")), { action: "stop", reason: "limit" });
+  assert.deepEqual(planTurnsPage(start, page(null)), { action: "stop", reason: "unconfirmed" }, "a full page without a token");
+});
+
+test("reads how many turns a read call asks for", () => {
+  assert.equal(requestedTurns(body(["hNvQHb", ["c_1", 100, null]])), 100);
+  assert.equal(requestedTurns(body(["MaZiqc", [35, null]])), null);
+  assert.equal(requestedTurns("not a body"), null);
+});
+
+test("points the open chat's first read call at an older page", () => {
+  const turnsPage = { id: "c_1", token: "older-1" };
+  const rewritten = rewriteSyncCall(body(["hNvQHb", ["c_1", 10, null, 1]]), { enlarge: true, listToken: null, turnsPage });
+  assert.equal(rewritten?.usedTurnsToken, true);
+  assert.deepEqual(argsByRpc(rewritten!.body).get("hNvQHb"), ["c_1", 100, "older-1", 1]);
+  const bareId = rewriteSyncCall(body(["hNvQHb", ["1", 10, null]]), { enlarge: false, listToken: null, turnsPage });
+  assert.deepEqual(argsByRpc(bareId!.body).get("hNvQHb"), ["1", 10, "older-1"], "ids match with or without c_");
+  const other = rewriteSyncCall(body(["hNvQHb", ["c_2", 10, null]]), { enlarge: false, listToken: null, turnsPage });
+  assert.equal(other, null, "another chat's read is left alone");
+  const filled = rewriteSyncCall(body(["hNvQHb", ["c_1", 10, "own"]]), { enlarge: false, listToken: null, turnsPage });
+  assert.equal(filled, null, "the page's own later pages are left alone");
+  const list = rewriteSyncCall(body(["MaZiqc", [35, null, [1]]]), { enlarge: false, listToken: null, turnsPage });
+  assert.equal(list, null, "list calls never take a turns token");
+  assert.equal(rewriteSyncCall(body(["hNvQHb", ["c_1", 10, null]]), { enlarge: true, listToken: null })?.usedTurnsToken, false);
+});
+
+test("keeps the reply the user chose at a page boundary", () => {
+  const [, older] = chat[0] as [Turn, Turn];
+  const page = normalizeGeminiConversation("c_x", "", [older], "rc_cand1b");
+  assert.deepEqual(page.messages.map((m) => m.sourceId), ["r_turn1:prompt", "rc_cand1b"]);
+  const unknown = normalizeGeminiConversation("c_x", "", [older], "rc_gone");
+  assert.deepEqual(unknown.messages.map((m) => m.sourceId), ["r_turn1:prompt", "rc_cand1a"], "falls back to the first");
+});
+
+test("reads which reply the oldest turn of a page kept before it", () => {
+  const [newer] = chat[0] as [Turn, Turn];
+  assert.equal(keptIdBefore([newer]), "rc_cand1b");
+  assert.equal(keptIdBefore(chat[0]), null, "the chat's first turn has no turn before it");
+  assert.equal(keptIdBefore([]), null);
 });

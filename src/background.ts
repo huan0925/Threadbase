@@ -84,12 +84,12 @@ async function handle(request: BackgroundRequest, sender: chrome.runtime.Message
       await onGeminiListed(request.chats);
       return null;
     case "gemini-captured":
-      await onGeminiCaptured(sender.tab?.id, request.conversation);
+      await onGeminiCaptured(request.conversation);
       return null;
     case "gemini-list-done":
       return onGeminiListDone(sender.tab?.id, request.enlargeFailed, request.diagnosis);
     case "gemini-step-done":
-      return onGeminiStepDone(sender.tab?.id, request.id, request.ok, request.enlargeFailed);
+      return onGeminiStepDone(sender.tab?.id, request.id, request.ok, request.enlargeFailed, request.partial);
   }
 }
 

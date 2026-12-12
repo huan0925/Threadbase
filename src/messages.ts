@@ -20,8 +20,11 @@ export type BackgroundRequest =
   | { type: "gemini-captured"; conversation: NormalizedConversation }
   /** The sync tab finished listing chats. */
   | { type: "gemini-list-done"; enlargeFailed: boolean; diagnosis: string | null }
-  /** The sync tab finished (or gave up) reading a chat. */
-  | { type: "gemini-step-done"; id: string; ok: boolean; enlargeFailed: boolean };
+  /**
+   * The sync tab finished (or gave up) reading a chat. `ok`: some of it was read;
+   * `partial`: older turns remain unread.
+   */
+  | { type: "gemini-step-done"; id: string; ok: boolean; enlargeFailed: boolean; partial: boolean };
 
 /** What a Gemini tab should do next. */
 export type GeminiInstruction =

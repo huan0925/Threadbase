@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { geminiQueue, mergeGeminiConversation } from "../src/gemini-backfill.ts";
+import { geminiQueue, mergeGeminiConversation, olderTurnsMissedLabel } from "../src/gemini-backfill.ts";
 import type { NormalizedMessage, StoredConversation } from "../src/types.ts";
 
 const message = (sourceId: string, createdAt: number, role: NormalizedMessage["role"] = "user"): NormalizedMessage => ({
@@ -64,4 +64,9 @@ test("merges a partial page load into what was stored, in time order", () => {
   assert.equal(merged.updatedAt, 3000);
   assert.equal(mergeGeminiConversation(existing, incoming, "Renamed").title, "Renamed", "the list's title wins");
   assert.equal(mergeGeminiConversation(undefined, incoming, undefined).messages.length, 3);
+});
+
+test("names chats whose older turns couldn't be read", () => {
+  assert.equal(olderTurnsMissedLabel(1), "the older turns of 1 long chat");
+  assert.equal(olderTurnsMissedLabel(3), "the older turns of 3 long chats");
 });
