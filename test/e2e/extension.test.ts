@@ -29,6 +29,12 @@ const fakeSites = {
   chatgptLoggedIn: true,
   claudeLoggedIn: true,
   chatgpt: [...chatgptConversations],
+  /** Archived ChatGPT chats (left out of the main list). */
+  chatgptArchived: [] as ChatGPTConversation[],
+  /** ChatGPT Projects: id → chats in it. */
+  chatgptProjects: {} as Record<string, ChatGPTConversation[]>,
+  /** Makes ChatGPT's project sidebar fail. */
+  chatgptProjectsFail: false,
   /** Page sizes the Gemini page's list and read calls asked for, in order. */
   geminiPageSizes: [] as number[],
   /** Makes Gemini refuse page sizes above the page's defaults. */
@@ -109,21 +115,33 @@ function serveChatGPT(url: URL, authorization: string | undefined): Reply {
   if (url.pathname === "/api/auth/session") {
     return { json: fakeSites.chatgptLoggedIn ? { accessToken: "test-token" } : {} };
   }
+  const listItem = (c: ChatGPTConversation) => ({ id: c.conversation_id, title: c.title, update_time: c.update_time });
   if (url.pathname === "/backend-api/conversations") {
     if (!authorized) return { status: 401 };
     // One conversation per page, to exercise pagination.
     const offset = Number(url.searchParams.get("offset"));
-    const items = fakeSites.chatgpt.slice(offset, offset + 1).map((c) => ({
-      id: c.conversation_id,
-      title: c.title,
-      update_time: c.update_time,
-    }));
-    return { json: { items, total: fakeSites.chatgpt.length } };
+    const list = url.searchParams.get("is_archived") === "true" ? fakeSites.chatgptArchived : fakeSites.chatgpt;
+    return { json: { items: list.slice(offset, offset + 1).map(listItem), total: list.length } };
+  }
+  if (url.pathname === "/backend-api/gizmos/snorlax/sidebar") {
+    if (!authorized) return { status: 401 };
+    if (fakeSites.chatgptProjectsFail) return { status: 404 };
+    const items = Object.keys(fakeSites.chatgptProjects).map((id) => ({ gizmo: { id, display: { name: id } } }));
+    return { json: { items, cursor: null } };
+  }
+  const project = url.pathname.match(/^\/backend-api\/gizmos\/([^/]+)\/conversations$/);
+  if (project) {
+    if (!authorized) return { status: 401 };
+    // One conversation per page, to exercise cursor paging.
+    const chats = fakeSites.chatgptProjects[project[1]!] ?? [];
+    const at = Number(url.searchParams.get("cursor") ?? "0");
+    return { json: { items: chats.slice(at, at + 1).map(listItem), cursor: at + 1 < chats.length ? String(at + 1) : null } };
   }
   const detail = url.pathname.match(/^\/backend-api\/conversation\/(.+)$/);
   if (detail) {
     if (!authorized) return { status: 401 };
-    const conversation = fakeSites.chatgpt.find((c) => c.conversation_id === detail[1]);
+    const all = [...fakeSites.chatgpt, ...fakeSites.chatgptArchived, ...Object.values(fakeSites.chatgptProjects).flat()];
+    const conversation = all.find((c) => c.conversation_id === detail[1]);
     return conversation ? { json: conversation } : { status: 404 };
   }
   return { html: "<title>ChatGPT (fake)</title><p>fake chatgpt.com</p>" };
@@ -461,6 +479,80 @@ test("scheduled syncs run quietly in background tabs", async () => {
   assert.deepEqual(await resultTitles(popup, "電影"), ["電影推薦"]);
   assert.deepEqual(await resultTitles(popup, "多肉"), ["盆栽照顧"]);
   assert.equal(await popup.locator("#auto-sync").inputValue(), "60", "hourly by default");
+  await popup.close();
+});
+
+function chatgptChat(id: string, title: string, update_time: number, question: string): ChatGPTConversation {
+  const base = chatgptConversations[1]!;
+  const mapping = structuredClone(base.mapping);
+  const firstUser = Object.values(mapping).find((node) => node.message?.author.role === "user");
+  firstUser!.message!.content = { content_type: "text", parts: [question] };
+  return { ...base, mapping, conversation_id: id, id, title, update_time };
+}
+
+test("ChatGPT archived chats and chats in Projects become searchable, each saved once", async () => {
+  fakeSites.chatgptArchived.push(chatgptChat("c0ffee00-0000-4000-8000-0000000000a1", "舊的旅行計畫", 1600000000, "京都紅葉季住哪裡？"));
+  const inBoth = chatgptChat("c0ffee00-0000-4000-8000-0000000000b2", "搬家清單", 1740000000, "搬家前要先停哪些帳單？");
+  // ChatGPT lists some project chats in the main list too.
+  fakeSites.chatgpt.push(inBoth);
+  fakeSites.chatgptProjects["g-p-move"] = [
+    inBoth,
+    chatgptChat("c0ffee00-0000-4000-8000-0000000000b1", "搬家公司比較", 1735000000, "搬家公司怎麼估價？"),
+  ];
+  const popup = await openPopup();
+  const before = await status("chatgpt");
+  await popup.locator(".source-row", { hasText: "ChatGPT" }).locator("button").click();
+
+  const after = await waitForStatus("chatgpt", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running);
+  // 4 main-list chats + the shared one, 1 archived, 1 more in the project; the shared one counted once.
+  assert.deepEqual(after.lastResult, { listed: 7, fetched: 3, failed: 0 });
+  assert.equal(after.error, null);
+  assert.deepEqual(await resultTitles(popup, "紅葉"), ["舊的旅行計畫"], "archived chat is searchable");
+  assert.deepEqual(await resultTitles(popup, "估價"), ["搬家公司比較"], "project chat is searchable");
+  assert.deepEqual(await resultTitles(popup, "停哪些帳單"), ["搬家清單"], "a chat in two lists shows up once");
+  assert.equal(await popup.locator(".source-row", { hasText: "ChatGPT" }).locator(".detail").count(), 0, "nothing was missed");
+
+  const stored = await worker.evaluate(
+    () =>
+      new Promise<number>((resolve, reject) => {
+        const open = indexedDB.open("threadbase");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const all = open.result.transaction("conversations").objectStore("conversations").getAllKeys();
+          all.onsuccess = () => resolve(all.result.filter((key) => String(key).startsWith("chatgpt:")).length);
+        };
+      }),
+  );
+  assert.equal(stored, 7, "4 + 1 + 1 + 1 ChatGPT chats, no duplicates");
+
+  // Syncing again downloads nothing new and still lists each chat once.
+  const again = await status("chatgpt");
+  await popup.locator(".source-row", { hasText: "ChatGPT" }).locator("button").click();
+  const second = await waitForStatus("chatgpt", (s) => s.lastSuccessAt !== again.lastSuccessAt && !s.running);
+  assert.deepEqual(second.lastResult, { listed: 7, fetched: 0, failed: 0 });
+  await popup.close();
+});
+
+test("when ChatGPT Projects can't be read, the sync still succeeds and the popup says so", async () => {
+  fakeSites.chatgptProjectsFail = true;
+  const popup = await openPopup();
+  const before = await status("chatgpt");
+  await popup.locator(".source-row", { hasText: "ChatGPT" }).locator("button").click();
+
+  const after = await waitForStatus("chatgpt", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running);
+  assert.equal(after.error, null, "the main list still synced");
+  assert.deepEqual(after.lastResult?.incomplete, ["Projects"]);
+  const row = popup.locator(".source-row", { hasText: "ChatGPT" });
+  await row.locator(".detail", { hasText: "Couldn't read Projects this time" }).waitFor();
+  assert.match(await row.locator(".status").textContent() ?? "", /synced just now/);
+  if (process.env.SCREENSHOT_DIR) await popup.screenshot({ path: join(process.env.SCREENSHOT_DIR, "popup-incomplete.png") });
+
+  // Once Projects can be read again, the note goes away.
+  fakeSites.chatgptProjectsFail = false;
+  const failed = await status("chatgpt");
+  await row.locator("button").click();
+  const fixed = await waitForStatus("chatgpt", (s) => s.lastSuccessAt !== failed.lastSuccessAt && !s.running);
+  assert.equal(fixed.lastResult?.incomplete, undefined);
   await popup.close();
 });
 

@@ -159,6 +159,7 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number): H
 
   let main: HTMLElement;
   let detail: string | null = null;
+  let warning = false;
   if (status.running) {
     const text = status.total > 0 ? `Syncing ${status.done}/${status.total}…` : "Checking for new chats…";
     main = el("span", { className: "status", title: text }, [text]);
@@ -171,6 +172,12 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number): H
     detail = synced;
   } else {
     main = el("span", { className: "status", title: synced }, [synced]);
+    // Lists the last sync couldn't read (say, ChatGPT's archived chats): never miss them silently.
+    const missed = status.lastResult?.incomplete ?? [];
+    if (missed.length > 0) {
+      detail = `Couldn't read ${joinNames(missed)} this time. They'll be retried on the next sync.`;
+      warning = true;
+    }
   }
 
   const button = action
@@ -187,9 +194,17 @@ function renderSourceRow(source: SourceId, status: SyncStatus, count: number): H
 
   return el("div", { className: "source-row" }, [
     sourceTag(source),
-    el("div", { className: "status-block" }, [main, ...(detail ? [el("span", { className: "detail" }, [detail])] : [])]),
+    el("div", { className: "status-block" }, [
+      main,
+      ...(detail ? [el("span", { className: warning ? "detail warning" : "detail", title: detail }, [detail])] : []),
+    ]),
     button,
   ]);
+}
+
+/** "a", "a and b", "a, b and c". */
+function joinNames(names: string[]): string {
+  return names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
 /** Shows the site's tab if one is open (such as a sync tab waiting on a check), else opens it. */

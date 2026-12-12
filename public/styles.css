@@ -210,6 +210,10 @@ body.popup {
   font-size: 11px;
 }
 
+.source-row .detail.warning {
+  color: var(--attention);
+}
+
 .sync-button {
   padding: 2px 10px;
   border: 1px solid var(--border);
