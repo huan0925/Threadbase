@@ -28,8 +28,10 @@ export interface CapturedCall {
   rpcids: string[];
   /** The raw batchexecute response. */
   text: string;
-  /** Whether Threadbase rewrote this call (page sizes or list page) before it went out. */
+  /** Whether Threadbase rewrote this call (page sizes, list page or turns page) before it went out. */
   modified: boolean;
+  /** Whether Threadbase pointed this call at an older page of the open chat's turns. */
+  turnsPage: boolean;
 }
 
 /** Asks gemini-page.ts to post again the calls it captured before the content script was listening. */

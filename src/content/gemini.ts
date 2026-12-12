@@ -1,15 +1,22 @@
 import { sendToBackground, type GeminiInstruction } from "../messages.ts";
 import {
   chatTurns,
+  geminiSyncUrl,
   isSignedIn,
+  keptIdBefore,
   LIST_TOKEN_KEY,
   listChats,
   nextListToken,
+  nextTurnsToken,
   normalizeGeminiConversation,
   parseBatchResponse,
+  planTurnsPage,
   RPC_LIST_CHATS,
   RPC_READ_CHAT,
   SYNC_TAB_PARAM,
+  TURNS_PAGE_KEY,
+  type TurnsPage,
+  type TurnsProgress,
 } from "../providers/gemini.ts";
 import {
   BRIDGE_SOURCE,
@@ -32,6 +39,12 @@ const CHAT_TIMEOUT_MS = 25_000;
 const LIST_PAGES_KEY = "threadbase:gemini-list-pages";
 const MAX_LIST_PAGES = 100;
 /**
+ * sessionStorage key for the open chat's paging across loads: the older-page
+ * tokens followed so far, and the reply the oldest turn read so far says was
+ * kept for the turn before it (the newest turn of the next older page).
+ */
+const TURNS_PROGRESS_KEY = "threadbase:gemini-turns-progress";
+/**
  * Pauses before opening the next chat, so a sync reads at a person's pace:
  * longer before a full page load, which costs dozens of requests.
  */
@@ -46,6 +59,29 @@ let listedAt = 0;
 let listToken: string | null = null;
 /** Gemini refused a call Threadbase rewrote (larger pages or a list page). */
 let rewriteRefused = false;
+/** Gemini refused a read call Threadbase pointed at an older page of turns. */
+let turnsRefused = false;
+
+interface TurnsState extends TurnsProgress {
+  keptId: string | null;
+}
+/** Paging of the open chat left by an earlier load of this tab, if any. */
+const turnsState: TurnsState | null = readTurnsState();
+/** For each chat read on this load: its older page's token, the reply kept before its oldest turn, and whether it was an older page. */
+const lastRead = new Map<string, { token: string | null; keptBefore: string | null; turnsPage: boolean }>();
+
+function readTurnsState(): TurnsState | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(TURNS_PROGRESS_KEY) ?? "null") as TurnsState | null;
+  } catch {
+    return null;
+  }
+}
+
+function clearTurnsState(): void {
+  sessionStorage.removeItem(TURNS_PROGRESS_KEY);
+  sessionStorage.removeItem(TURNS_PAGE_KEY);
+}
 
 /** Problems parsing captured responses, for the diagnosis shown when a sync finds no chats. */
 let parseError = "";
@@ -58,8 +94,10 @@ function onCaptured(call: CapturedCall): void {
       payload = parseBatchResponse(call.text, rpcid);
     } catch (error) {
       parseError = error instanceof Error ? error.message : String(error);
-      // Gemini refused the page's call; if Threadbase rewrote it, that's why.
-      if (call.modified) rewriteRefused = true;
+      // Gemini refused the page's call; if Threadbase rewrote it, that's why. A
+      // refused older page leaves larger pages on: the chat's first page took them.
+      if (call.turnsPage) turnsRefused = true;
+      else if (call.modified) rewriteRefused = true;
       continue;
     }
     if (rpcid === RPC_LIST_CHATS) {
@@ -72,7 +110,13 @@ function onCaptured(call: CapturedCall): void {
     const turns = chatTurns(payload);
     const id = turns.map((turn) => (Array.isArray(turn[0]) ? turn[0][0] : null)).find((v) => typeof v === "string");
     if (typeof id !== "string") continue;
-    const conversation = normalizeGeminiConversation(id, "", turns);
+    // On an older page, the newest turn's kept reply is named by a turn read on an earlier load.
+    const newerKeptId = call.turnsPage && turnsState?.id === id ? turnsState.keptId : null;
+    // Prefer the older page asked for over any other read of the same chat on this load.
+    if (!(lastRead.get(id)?.turnsPage && !call.turnsPage)) {
+      lastRead.set(id, { token: nextTurnsToken(payload), keptBefore: keptIdBefore(turns), turnsPage: call.turnsPage });
+    }
+    const conversation = normalizeGeminiConversation(id, "", turns, newerKeptId);
     if (conversation.messages.length === 0) continue;
     void sendToBackground({ type: "gemini-captured", conversation })
       .then(() => readChats.add(id))
@@ -117,15 +161,44 @@ function chatLink(id: string): HTMLAnchorElement | null {
 }
 
 async function capture(id: string): Promise<void> {
-  await waitFor(() => readChats.has(id) || rewriteRefused, CHAT_TIMEOUT_MS);
+  await waitFor(() => readChats.has(id) || rewriteRefused || turnsRefused, CHAT_TIMEOUT_MS);
+  // Pages of this chat read on earlier loads of the tab.
+  const earlier = turnsState?.id === id ? turnsState : null;
+  const read = lastRead.get(id);
+  let partial = false;
+  if (readChats.has(id) && read && !rewriteRefused) {
+    const plan = planTurnsPage(earlier ?? { id, tokens: [] }, read.token);
+    if (plan.action === "load") {
+      await loadOlderTurns({ ...plan.progress, keptId: read.keptBefore }, plan.progress.tokens.at(-1)!);
+      return;
+    }
+    partial = plan.action === "stop";
+  } else if (earlier) {
+    // An older page was refused or didn't load; the newer pages are kept.
+    partial = true;
+  }
+  clearTurnsState();
   return follow(
     await sendToBackground<GeminiInstruction>({
       type: "gemini-step-done",
       id,
-      ok: readChats.has(id),
+      ok: readChats.has(id) || earlier !== null,
       enlargeFailed: rewriteRefused,
+      partial,
     }),
   );
+}
+
+/**
+ * Loads the chat again with its older page's token left for the page's own
+ * first read call (see gemini-page.ts), in this load's sync mode. The
+ * background then asks this tab to capture the same chat again.
+ */
+async function loadOlderTurns(state: TurnsState, token: string): Promise<void> {
+  sessionStorage.setItem(TURNS_PROGRESS_KEY, JSON.stringify(state));
+  sessionStorage.setItem(TURNS_PAGE_KEY, JSON.stringify({ id: state.id, token } satisfies TurnsPage));
+  await sleep(LOAD_PAUSE_MS);
+  location.assign(geminiSyncUrl(state.id, loadedMode === "enlarge"));
 }
 
 /**
@@ -150,6 +223,7 @@ async function loadNextListPage(): Promise<boolean> {
 async function follow(instruction: GeminiInstruction): Promise<void> {
   switch (instruction.action) {
     case "list":
+      clearTurnsState();
       await waitFor(() => listedAt > 0 || rewriteRefused, LIST_TIMEOUT_MS);
       if (instruction.allPages && (await loadNextListPage())) return;
       sessionStorage.removeItem(LIST_PAGES_KEY);
@@ -164,6 +238,7 @@ async function follow(instruction: GeminiInstruction): Promise<void> {
     case "capture":
       return capture(instruction.id);
     case "navigate": {
+      clearTurnsState();
       // Opening the chat from the page's own chat list loads just that chat,
       // like a person clicking it; a full page load costs dozens of requests.
       // A different mode (enlarging turned off) only takes effect on a fresh load.

@@ -212,7 +212,8 @@ flowchart LR
 What this means for you:
 
 - 🐢 **The first sync is slow**: about 5 seconds per chat, so 100 chats take
-  roughly 10 minutes. After that, only new and changed chats are opened.
+  roughly 10 minutes, plus about 6 seconds for every 100 turns past the
+  first 100 in a long chat. After that, only new and changed chats are opened.
 - 🗂️ **A Gemini tab is open while it syncs.** Leave it alone; it closes by
   itself when done.
 - 🤖 **Google may ask for a robot check.** The sync stops and shows you the
@@ -292,7 +293,11 @@ has to read everything, which takes a few seconds at that size.
   [open an issue](https://github.com/huan0925/Threadbase/issues) if it does.
 - **Gemini:**
   - Only the reply draft you chose is saved.
-  - Very long chats (over 100 turns) may be saved only in part.
+  - Long chats are read 100 turns at a time, one page load each, so a chat
+    with 300 turns takes about 3 loads. If the older turns can't be read
+    (for example, after a change on gemini.google.com), the newer ones are
+    kept, the popup says how many chats were left incomplete, and the next
+    sync tries again. Up to 50 pages (about 5,000 turns) are read per chat.
 - **ChatGPT:**
   - Archived chats and chats in your own Projects are included. Projects
     that others shared with you aren't yet.
