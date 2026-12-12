@@ -1,6 +1,6 @@
-import type { ConversationSummary, ProviderClient } from "../sync.ts";
+import type { ConversationGroup, ConversationSummary, ProviderClient } from "../sync.ts";
 import type { NormalizedConversation, NormalizedMessage, Role } from "../types.ts";
-import { getJson, NotLoggedInError, toEpochMs, type FetchLike } from "./http.ts";
+import { getJson, isNotLoggedIn, NotLoggedInError, toEpochMs, type FetchLike } from "./http.ts";
 
 /**
  * ChatGPT, read through the same endpoints chatgpt.com's own UI uses.
@@ -44,9 +44,27 @@ export interface ChatGPTConversation {
   current_node?: string | null;
 }
 
+interface ConversationListItem {
+  id: string;
+  title?: string | null;
+  update_time?: number | string | null;
+}
+
 interface ConversationListPage {
-  items: { id: string; title?: string | null; update_time?: number | string | null }[];
+  items: ConversationListItem[];
   total?: number;
+}
+
+/** A page of Projects ("snorlax" gizmos) from the sidebar. */
+interface ProjectSidebarPage {
+  items?: { gizmo?: { id?: string; gizmo?: { id?: string } } }[];
+  cursor?: string | null;
+}
+
+/** A page of one project's conversations. */
+interface ProjectConversationsPage {
+  items?: ConversationListItem[];
+  cursor?: string | number | null;
 }
 
 export function createChatGPTClient(fetch: FetchLike, origin = CHATGPT_ORIGIN): ProviderClient {
@@ -63,34 +81,109 @@ export function createChatGPTClient(fetch: FetchLike, origin = CHATGPT_ORIGIN): 
     );
     return { Authorization: `Bearer ${await accessToken}` };
   };
+  const get = async <T>(path: string) => getJson<T>(`${origin}${path}`, { fetch, site: "ChatGPT", headers: await authHeaders() });
+
+  async function* listByOffset(archived: boolean): AsyncIterable<ConversationSummary> {
+    const filter = archived ? "&is_archived=true" : "";
+    for (let offset = 0; ; ) {
+      const page = await get<ConversationListPage>(
+        `/backend-api/conversations?offset=${offset}&limit=${PAGE_SIZE}&order=updated${filter}`,
+      );
+      for (const item of page.items) yield toSummary(item);
+      offset += page.items.length;
+      if (page.items.length === 0 || (typeof page.total === "number" && offset >= page.total)) return;
+    }
+  }
+
+  /**
+   * The user's own Projects, read from the sidebar. If a page fails, the
+   * projects read so far are kept and the error is returned alongside them.
+   */
+  async function listProjectIds(): Promise<{ ids: string[]; error?: unknown }> {
+    const ids: string[] = [];
+    const sidebar = "/backend-api/gizmos/snorlax/sidebar?owned_only=true&conversations_per_gizmo=0";
+    const path = (cursor: string | null) => (cursor === null ? sidebar : `${sidebar}&cursor=${encodeURIComponent(cursor)}`);
+    try {
+      for await (const page of pagesByCursor<ProjectSidebarPage>(path, null)) {
+        for (const item of page.items ?? []) {
+          // Seen both as items[].gizmo.id and, in some versions, items[].gizmo.gizmo.id.
+          const id = item.gizmo?.gizmo?.id ?? item.gizmo?.id;
+          if (id && !ids.includes(id)) ids.push(id);
+        }
+      }
+    } catch (error) {
+      if (isNotLoggedIn(error)) throw error;
+      return { ids, error };
+    }
+    return { ids };
+  }
+
+  async function* listProject(projectId: string): AsyncIterable<ConversationSummary> {
+    for await (const page of pagesByCursor<ProjectConversationsPage>(
+      (cursor) => `/backend-api/gizmos/${encodeURIComponent(projectId)}/conversations?cursor=${encodeURIComponent(cursor ?? "0")}`,
+      "0",
+    )) {
+      for (const item of page.items ?? []) yield toSummary(item);
+    }
+  }
+
+  /**
+   * Pages a cursor-paged list until a page comes back empty or without a
+   * cursor, or repeats a cursor (so a misbehaving response can't loop).
+   */
+  async function* pagesByCursor<T extends { items?: unknown[]; cursor?: string | number | null }>(
+    path: (cursor: string | null) => string,
+    first: string | null,
+  ): AsyncIterable<T> {
+    const seen = new Set<string>();
+    for (let cursor = first; ; ) {
+      if (cursor !== null) seen.add(cursor);
+      const page = await get<T>(path(cursor));
+      yield page;
+      const next = page.cursor === null || page.cursor === undefined ? "" : String(page.cursor);
+      if (!page.items?.length || next === "" || seen.has(next)) return;
+      cursor = next;
+    }
+  }
 
   return {
     source: "chatgpt",
 
-    async *listConversations(): AsyncIterable<ConversationSummary> {
-      const headers = await authHeaders();
-      for (let offset = 0; ; ) {
-        const page = await getJson<ConversationListPage>(
-          `${origin}/backend-api/conversations?offset=${offset}&limit=${PAGE_SIZE}&order=updated`,
-          { fetch, site: "ChatGPT", headers },
-        );
-        for (const item of page.items) {
-          yield { id: item.id, title: item.title ?? "", updatedAt: toEpochMs(item.update_time) };
-        }
-        offset += page.items.length;
-        if (page.items.length === 0 || (typeof page.total === "number" && offset >= page.total)) return;
+    /** The main chat list only; sync reads every list through listConversationGroups. */
+    listConversations: () => listByOffset(false),
+
+    /**
+     * The main list, archived chats, then each of the user's own Projects.
+     * ChatGPT leaves archived chats out of the main list, and not every
+     * project chat is in it either.
+     */
+    async *listConversationGroups(): AsyncIterable<ConversationGroup> {
+      yield { name: "chats", optional: false, conversations: listByOffset(false) };
+      yield { name: "archived chats", optional: true, conversations: listByOffset(true) };
+
+      const projects = await listProjectIds();
+      for (const projectId of projects.ids) {
+        yield { name: PROJECTS, optional: true, conversations: listProject(projectId) };
       }
+      if ("error" in projects) yield { name: PROJECTS, optional: true, conversations: failing(projects.error) };
     },
 
     async getConversation(id) {
-      const conversation = await getJson<ChatGPTConversation>(`${origin}/backend-api/conversation/${id}`, {
-        fetch,
-        site: "ChatGPT",
-        headers: await authHeaders(),
-      });
+      const conversation = await get<ChatGPTConversation>(`/backend-api/conversation/${id}`);
       return normalizeChatGPTConversation({ ...conversation, conversation_id: conversation.conversation_id ?? id });
     },
   };
+}
+
+const PROJECTS = "Projects";
+
+function toSummary(item: ConversationListItem): ConversationSummary {
+  return { id: item.id, title: item.title ?? "", updatedAt: toEpochMs(item.update_time) };
+}
+
+/** A list that fails as soon as it's read, so the miss is reported like any other. */
+async function* failing(error: unknown): AsyncIterable<never> {
+  throw error;
 }
 
 /** Content types that hold settings or model reasoning rather than conversation text. */
