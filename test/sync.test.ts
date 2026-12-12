@@ -105,3 +105,137 @@ test("getJson retries rate limits and server errors, then gives up", async () =>
   await assert.rejects(getJson("https://x.test/gone", options), /HTTP 404/);
   assert.equal(site.requests.filter((r) => r.path === "/gone").length, 1, "client errors aren't retried");
 });
+
+function groupedClient(groups: { name: string; optional?: boolean; items: ConversationSummary[] | Error }[]) {
+  const fetched: string[] = [];
+  const listed: string[] = [];
+  const client: ProviderClient = {
+    source: "chatgpt",
+    async *listConversations() {
+      throw new Error("listConversationGroups should be used");
+    },
+    async *listConversationGroups() {
+      for (const group of groups) {
+        yield {
+          name: group.name,
+          optional: group.optional ?? false,
+          conversations: (async function* () {
+            if (group.items instanceof Error) throw group.items;
+            for (const summary of group.items) {
+              listed.push(`${group.name}/${summary.id}`);
+              yield summary;
+            }
+          })(),
+        };
+      }
+    },
+    async getConversation(id) {
+      fetched.push(id);
+      return conversation(id);
+    },
+  };
+  return { client, fetched, listed };
+}
+
+const ids = (prefix: string, n: number, updatedAt = 1): ConversationSummary[] =>
+  Array.from({ length: n }, (_, i) => ({ id: `${prefix}${i}`, title: `${prefix}${i}`, updatedAt }));
+
+test("a client with several lists syncs all of them", async () => {
+  const { client, fetched } = groupedClient([
+    { name: "chats", items: ids("m", 2) },
+    { name: "archived chats", optional: true, items: ids("a", 1) },
+    { name: "Projects", optional: true, items: ids("p", 2) },
+  ]);
+  const { target } = memoryTarget();
+  const result = await syncProvider(client, target, { mode: "full" });
+  assert.deepEqual(result, { listed: 5, fetched: 5, failed: 0 }, "no incomplete field when nothing was missed");
+  assert.deepEqual(fetched, ["m0", "m1", "a0", "p0", "p1"]);
+});
+
+test("quick sync counts unchanged chats per list, so later lists are still read", async () => {
+  const main = ids("m", 50);
+  const archived = [...ids("new-a", 1, 9), ...ids("a", 30)];
+  const project = [...ids("new-p", 1, 9), ...ids("p", 30)];
+  const known = [...main, ...ids("a", 30), ...ids("p", 30)].map((s): [string, number | null] => [s.id, s.updatedAt]);
+  const { client, fetched, listed } = groupedClient([
+    { name: "chats", items: main },
+    { name: "archived chats", optional: true, items: archived },
+    { name: "Projects", optional: true, items: project },
+  ]);
+  const { target } = memoryTarget(known);
+  const result = await syncProvider(client, target, { mode: "quick" });
+  assert.deepEqual(fetched, ["new-a0", "new-p0"]);
+  assert.equal(listed.filter((l) => l.startsWith("chats/")).length, 20, "main list stops after 20 unchanged");
+  assert.equal(listed.filter((l) => l.startsWith("archived chats/")).length, 21);
+  assert.equal(listed.filter((l) => l.startsWith("Projects/")).length, 21);
+  assert.equal(result.listed, 62);
+});
+
+test("a chat listed in more than one list is downloaded and saved once", async () => {
+  const { client, fetched } = groupedClient([
+    { name: "chats", items: ids("c", 2) },
+    { name: "Projects", optional: true, items: [{ id: "c1", title: "c1", updatedAt: 1 }, { id: "p0", title: "p0", updatedAt: 1 }] },
+    { name: "Projects", optional: true, items: [{ id: "p0", title: "p0", updatedAt: 1 }] },
+  ]);
+  const { target, stored } = memoryTarget();
+  const saves: string[] = [];
+  const save = target.save;
+  target.save = async (c, at) => {
+    saves.push(c.sourceId);
+    await save(c, at);
+  };
+  const result = await syncProvider(client, target, { mode: "full" });
+  assert.deepEqual(fetched, ["c0", "c1", "p0"]);
+  assert.deepEqual(saves, ["c0", "c1", "p0"]);
+  assert.equal(stored.size, 3);
+  assert.equal(result.listed, 3, "duplicates aren't counted as listed");
+});
+
+test("an unreadable optional list is reported while the rest still syncs", async () => {
+  const { client, fetched } = groupedClient([
+    { name: "chats", items: ids("m", 2) },
+    { name: "archived chats", optional: true, items: new Error("ChatGPT returned HTTP 500") },
+    { name: "Projects", optional: true, items: new Error("HTTP 404") },
+    { name: "Projects", optional: true, items: ids("p", 1) },
+    { name: "Projects", optional: true, items: new Error("HTTP 404") },
+  ]);
+  const { target } = memoryTarget();
+  const result = await syncProvider(client, target, { mode: "full" });
+  assert.deepEqual(fetched, ["m0", "m1", "p0"]);
+  assert.deepEqual(result, { listed: 3, fetched: 3, failed: 0, incomplete: ["archived chats", "Projects"] });
+});
+
+test("chats listed before an optional list fails are still saved", async () => {
+  const { client, fetched } = groupedClient([{ name: "chats", items: ids("m", 1) }]);
+  const base = client.listConversationGroups!.bind(client);
+  client.listConversationGroups = async function* () {
+    yield* base();
+    yield {
+      name: "archived chats",
+      optional: true,
+      conversations: (async function* () {
+        yield { id: "a0", title: "a0", updatedAt: 1 };
+        throw new Error("HTTP 500 on page 2");
+      })(),
+    };
+  };
+  const { target } = memoryTarget();
+  const result = await syncProvider(client, target, { mode: "full" });
+  assert.deepEqual(fetched, ["m0", "a0"]);
+  assert.deepEqual(result.incomplete, ["archived chats"]);
+});
+
+test("a failing required list still fails the sync", async () => {
+  const { client } = groupedClient([{ name: "chats", items: new Error("HTTP 500") }]);
+  const { target } = memoryTarget();
+  await assert.rejects(syncProvider(client, target, { mode: "full" }), /HTTP 500/);
+});
+
+test("signing out during an optional list still stops the sync", async () => {
+  const { client } = groupedClient([
+    { name: "chats", items: ids("m", 1) },
+    { name: "archived chats", optional: true, items: new NotLoggedInError("ChatGPT") },
+  ]);
+  const { target } = memoryTarget();
+  await assert.rejects(syncProvider(client, target, { mode: "full" }), { name: "NotLoggedInError" });
+});
