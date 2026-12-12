@@ -11,6 +11,7 @@ import {
   normalizeGeminiConversation,
   parseBatchResponse,
   planTurnsPage,
+  readSessionJson,
   RPC_LIST_CHATS,
   RPC_READ_CHAT,
   SYNC_TAB_PARAM,
@@ -65,18 +66,22 @@ let turnsRefused = false;
 interface TurnsState extends TurnsProgress {
   keptId: string | null;
 }
-/** Paging of the open chat left by an earlier load of this tab, if any. */
-const turnsState: TurnsState | null = readTurnsState();
-/** For each chat read on this load: its older page's token, the reply kept before its oldest turn, and whether it was an older page. */
-const lastRead = new Map<string, { token: string | null; keptBefore: string | null; turnsPage: boolean }>();
 
-function readTurnsState(): TurnsState | null {
-  try {
-    return JSON.parse(sessionStorage.getItem(TURNS_PROGRESS_KEY) ?? "null") as TurnsState | null;
-  } catch {
-    return null;
-  }
+/** What one read of a chat on this load says about its older turns. */
+interface TurnsRead {
+  /** The older page's token, if any. */
+  token: string | null;
+  /** Whether it held as many turns as were asked for. */
+  full: boolean;
+  /** The reply its oldest turn says was kept for the turn before it. */
+  keptBefore: string | null;
+  /** Whether it was the older page this load asked for. */
+  turnsPage: boolean;
 }
+
+/** Paging of the open chat left by an earlier load of this tab, if any. */
+const turnsState = readSessionJson<TurnsState>(TURNS_PROGRESS_KEY);
+const lastRead = new Map<string, TurnsRead>();
 
 function clearTurnsState(): void {
   sessionStorage.removeItem(TURNS_PROGRESS_KEY);
@@ -114,7 +119,12 @@ function onCaptured(call: CapturedCall): void {
     const newerKeptId = call.turnsPage && turnsState?.id === id ? turnsState.keptId : null;
     // Prefer the older page asked for over any other read of the same chat on this load.
     if (!(lastRead.get(id)?.turnsPage && !call.turnsPage)) {
-      lastRead.set(id, { token: nextTurnsToken(payload), keptBefore: keptIdBefore(turns), turnsPage: call.turnsPage });
+      lastRead.set(id, {
+        token: nextTurnsToken(payload),
+        full: call.requestedTurns !== null && turns.length >= call.requestedTurns,
+        keptBefore: keptIdBefore(turns),
+        turnsPage: call.turnsPage,
+      });
     }
     const conversation = normalizeGeminiConversation(id, "", turns, newerKeptId);
     if (conversation.messages.length === 0) continue;
@@ -161,13 +171,15 @@ function chatLink(id: string): HTMLAnchorElement | null {
 }
 
 async function capture(id: string): Promise<void> {
-  await waitFor(() => readChats.has(id) || rewriteRefused || turnsRefused, CHAT_TIMEOUT_MS);
   // Pages of this chat read on earlier loads of the tab.
   const earlier = turnsState?.id === id ? turnsState : null;
+  // On an older-page load, wait for that page, not just any read of the chat.
+  const readNow = () => readChats.has(id) && (earlier === null || lastRead.get(id)?.turnsPage === true);
+  await waitFor(() => readNow() || rewriteRefused || turnsRefused, CHAT_TIMEOUT_MS);
   const read = lastRead.get(id);
   let partial = false;
-  if (readChats.has(id) && read && !rewriteRefused) {
-    const plan = planTurnsPage(earlier ?? { id, tokens: [] }, read.token);
+  if (readNow() && read) {
+    const plan = planTurnsPage(earlier ?? { id, tokens: [] }, read);
     if (plan.action === "load") {
       await loadOlderTurns({ ...plan.progress, keptId: read.keptBefore }, plan.progress.tokens.at(-1)!);
       return;
@@ -177,12 +189,16 @@ async function capture(id: string): Promise<void> {
     // An older page was refused or didn't load; the newer pages are kept.
     partial = true;
   }
+  const ok = readChats.has(id) || earlier !== null;
   clearTurnsState();
+  // The next chat may open in this page, without a fresh load.
+  turnsRefused = false;
+  lastRead.delete(id);
   return follow(
     await sendToBackground<GeminiInstruction>({
       type: "gemini-step-done",
       id,
-      ok: readChats.has(id) || earlier !== null,
+      ok,
       enlargeFailed: rewriteRefused,
       partial,
     }),

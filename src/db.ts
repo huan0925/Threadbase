@@ -72,6 +72,13 @@ export async function saveConversation(
   await putConversations([stored]);
 }
 
+/** Records the list update time a conversation was last read whole at; the rest of it stays as stored. */
+export async function setListedUpdatedAt(key: string, listedUpdatedAt: number | null): Promise<void> {
+  const existing = await getConversation(key);
+  if (!existing) return;
+  await run("readwrite", (store) => store.put({ ...existing, listedUpdatedAt }));
+}
+
 export function getConversation(key: string): Promise<StoredConversation | undefined> {
   return run("readonly", (store) => store.get(key) as IDBRequest<StoredConversation | undefined>);
 }

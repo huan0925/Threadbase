@@ -1,5 +1,5 @@
 import { patchStatus, serialized } from "./background-status.ts";
-import { getConversation, knownUpdates, saveConversation } from "./db.ts";
+import { getConversation, knownUpdates, saveConversation, setListedUpdatedAt } from "./db.ts";
 import { NOT_LOGGED_IN, readStatus, ROBOT_CHECK, type GeminiInstruction } from "./messages.ts";
 import { geminiSyncUrl } from "./providers/gemini.ts";
 import { decideSyncMode } from "./schedule.ts";
@@ -89,7 +89,7 @@ export function mergeGeminiConversation(
 }
 
 /** How the popup names chats whose older turns couldn't be read ("Couldn't read {name} this time."). */
-export function olderTurnsMissed(count: number): string {
+export function olderTurnsMissedLabel(count: number): string {
   return `the older turns of ${count} long chat${count === 1 ? "" : "s"}`;
 }
 
@@ -182,7 +182,7 @@ export function onGeminiStepDone(
       return { action: "navigate", url: geminiSyncUrl(id, false), id };
     }
     // Whole: up to date with the list. Partial chats keep their old mark, so the next sync reads them again.
-    if (ok && !partial) await markListed(id);
+    if (ok && !partial) await setListedUpdatedAt(conversationKey("gemini", id), (await readIndex())[id]?.updatedAt ?? null);
     const next: SyncTabState = {
       ...state,
       partial: (state.partial ?? 0) + (ok && partial ? 1 : 0),
@@ -276,7 +276,7 @@ async function finish(state: SyncTabState, error?: string, closeTab = true): Pro
       listed: state.listed,
       fetched: state.fetched,
       failed: state.failed,
-      ...(state.partial ? { incomplete: [olderTurnsMissed(state.partial)] } : {}),
+      ...(state.partial ? { incomplete: [olderTurnsMissedLabel(state.partial)] } : {}),
     },
     lastSuccessAt: error ? status.lastSuccessAt : Date.now(),
   }));
@@ -288,14 +288,6 @@ async function finish(state: SyncTabState, error?: string, closeTab = true): Pro
     }
   }
   return { action: "done" };
-}
-
-/** Records that a chat was read whole at its current list update time. */
-async function markListed(id: string): Promise<void> {
-  const existing = await getConversation(conversationKey("gemini", id));
-  if (!existing) return;
-  const { key: _key, listedUpdatedAt: _listed, syncedAt: _synced, ...conversation } = existing;
-  await saveConversation(conversation, (await readIndex())[id]?.updatedAt ?? null);
 }
 
 async function readIndex(): Promise<GeminiIndex> {

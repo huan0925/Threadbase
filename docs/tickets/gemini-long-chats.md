@@ -9,9 +9,12 @@ Each ticket is done test-first (red, green, refactor).
 `src/providers/gemini.ts`
 
 - `nextTurnsToken(payload)`: `payload[1]` when it's a non-empty string, else null.
-- `planTurnsPage(progress, token)`: given what was read so far for a chat
-  (tokens used, page count) and the newest response's token, says whether to
-  load another page or stop, and why (`done`, `repeat`, `limit`). 50 pages max.
+- `planTurnsPage(progress, { token, full })`: given what was read so far for
+  a chat (tokens used) and the newest page (its token, and whether it held as
+  many turns as were asked for), says whether to load another page, finish,
+  or stop with turns unread (`repeat`, `limit`, `unconfirmed`). 50 pages max.
+- `requestedTurns(body)`: the turn count a read call asks for, passed with
+  each captured call so the content script can tell a full page.
 
 Tests: `test/gemini.test.ts`.
 

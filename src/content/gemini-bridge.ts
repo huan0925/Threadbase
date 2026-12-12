@@ -32,6 +32,8 @@ export interface CapturedCall {
   modified: boolean;
   /** Whether Threadbase pointed this call at an older page of the open chat's turns. */
   turnsPage: boolean;
+  /** The number of turns a read call asked for, as sent (null if unknown). */
+  requestedTurns: number | null;
 }
 
 /** Asks gemini-page.ts to post again the calls it captured before the content script was listening. */

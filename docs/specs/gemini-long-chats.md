@@ -58,8 +58,10 @@ the page's own first list call. Turns use the same approach.
    list (its `listedUpdatedAt` is recorded) only once every page was read.
    Until then, quick and full syncs queue it again.
 6. **When older turns can't be read.** That covers Gemini refusing the paged
-   call, a token that doesn't move to a new page, the page limit, and a
-   paged load that doesn't answer in time. In all of these:
+   call, a token that doesn't move to a new page, the page limit, a paged
+   load that doesn't answer in time, and a page that holds as many turns as
+   were asked for but carries no token (the token may have moved, so the
+   chat may go on). In all of these:
    - what was read is kept, and the sync still succeeds;
    - the chat is counted in `SyncResult.incomplete` as "the older turns of
      N long chat(s)", so the popup shows "Couldn't read the older turns of
@@ -90,6 +92,12 @@ the page's own first list call. Turns use the same approach.
   the repeat guard reports the chat as incomplete.
 - The read call's `args[0]` is the chat id, with or without the `c_` prefix.
 - Page 2 onwards keeps the page's own turn count (100 when enlarged).
+- On a paged load, the rewritten read is the page's first read of the chat.
+  The content script waits for that read specifically; if it never comes,
+  the chat is reported incomplete after the usual 25-second wait.
+- A chat of exactly one page's length (say 100 turns) can't be told apart
+  from a missing token, so it is reported incomplete and retried each sync.
+  Rare, and visible, which beats silent truncation.
 - The page tolerates showing older turns first on a load. The sync tab is in
   the background, so what it shows doesn't matter.
 
@@ -105,7 +113,8 @@ Automated (no Gemini account needed):
 - Unit tests: the next-page token is read from a read response; a read call
   for the same chat gets the token in an empty slot, other chats and filled
   slots are left alone, enlarging still works alongside; the paging decision
-  stops on no token, a repeated token, and the page limit; normalizing with
+  stops on no token, a repeated token, the page limit, and a full page with
+  no token; normalizing with
   a carried reply id keeps the right reply at the boundary.
 - End-to-end (built extension, fake gemini.google.com that pages turns 3 at a
   time): a 7-turn chat is read in 3 loads and every turn is searchable,

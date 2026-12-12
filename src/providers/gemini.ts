@@ -68,8 +68,21 @@ export interface TurnsProgress {
 export type TurnsPlan =
   | { action: "done" }
   | { action: "load"; progress: TurnsProgress }
-  /** Older turns remain but won't be read: the token repeated, or the page limit was reached. */
-  | { action: "stop"; reason: "repeat" | "limit" };
+  /**
+   * Older turns remain, or may, but won't be read: the token repeated, the page
+   * limit was reached, or a full page came without a token (so the token may
+   * have moved).
+   */
+  | { action: "stop"; reason: "repeat" | "limit" | "unconfirmed" };
+
+/** A JSON value kept in sessionStorage (shared by the page and content script worlds), or null. */
+export function readSessionJson<T>(key: string): T | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(key) ?? "null") as T | null;
+  } catch {
+    return null;
+  }
+}
 
 type Json = unknown;
 /** One conversation turn from hNvQHb: a prompt, its reply candidates, a timestamp. */
@@ -165,11 +178,15 @@ export function nextTurnsToken(payload: Json): string | null {
 
 /**
  * Whether to load an older page of a chat's turns after reading one whose
- * response carried `token`. A repeated token (the page didn't move) or the
- * page limit stops paging with older turns unread.
+ * response carried `token`, and held as many turns as were asked for (`full`).
+ * A repeated token (the page didn't move) or the page limit stops paging with
+ * older turns unread. So does a full page without a token: older turns may
+ * remain behind a token that isn't where it's read from, and saying so beats
+ * missing them silently. (A chat of exactly a page's length is then retried.)
  */
-export function planTurnsPage(progress: TurnsProgress, token: string | null): TurnsPlan {
-  if (token === null) return { action: "done" };
+export function planTurnsPage(progress: TurnsProgress, page: { token: string | null; full: boolean }): TurnsPlan {
+  const { token } = page;
+  if (token === null) return page.full ? { action: "stop", reason: "unconfirmed" } : { action: "done" };
   if (progress.tokens.includes(token)) return { action: "stop", reason: "repeat" };
   // The first page needed no token, so `tokens.length + 1` pages have been read.
   if (progress.tokens.length + 1 >= MAX_TURN_PAGES) return { action: "stop", reason: "limit" };
@@ -256,7 +273,7 @@ export function normalizeGeminiConversation(
   turns: Turn[],
   newerKeptId: string | null = null,
 ): NormalizedConversation {
-  const ordered = [...turns].sort((a, b) => (toTimestamp(at(a, 4)) ?? 0) - (toTimestamp(at(b, 4)) ?? 0));
+  const ordered = oldestFirst(turns);
   const messages: NormalizedMessage[] = [];
   let parentId: string | null = null;
 
@@ -306,9 +323,19 @@ export function normalizeGeminiConversation(
 
 /** The candidate id the oldest of `turns` says was kept for the turn before it (on an older page). */
 export function keptIdBefore(turns: Turn[]): string | null {
-  const oldest = [...turns].sort((a, b) => (toTimestamp(at(a, 4)) ?? 0) - (toTimestamp(at(b, 4)) ?? 0))[0];
+  const oldest = oldestFirst(turns)[0];
   const kept = at(oldest, 1, 2);
   return typeof kept === "string" ? kept : null;
+}
+
+function oldestFirst(turns: Turn[]): Turn[] {
+  return [...turns].sort((a, b) => (toTimestamp(at(a, 4)) ?? 0) - (toTimestamp(at(b, 4)) ?? 0));
+}
+
+/** The turn count a read call (hNvQHb) in a request body asks for, if it has one. */
+export function requestedTurns(body: string): number | null {
+  const count = argsByRpc(body).get(RPC_READ_CHAT)?.[1];
+  return typeof count === "number" ? count : null;
 }
 
 /** Google's [seconds, nanoseconds] timestamp as epoch milliseconds. */

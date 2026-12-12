@@ -463,6 +463,9 @@ function longGeminiChat(id: string, topic: string, count: number): unknown {
 }
 
 test("a Gemini chat longer than one page of turns is read whole", async () => {
+  // An earlier test turned larger pages off; this one reads with them on, like most syncs.
+  fakeSites.geminiRejectEnlarged = false;
+  await worker.evaluate(() => chrome.storage.local.set({ "gemini:enlarge": true }));
   geminiChats.unshift({ id: "c_eeee5555ffff6666", title: "長篇小說", updatedAt: [1792600500, 0], payload: longGeminiChat("c_eeee5555ffff6666", "小說", 7) });
   const popup = await openPopup();
   const before = await status("gemini");
@@ -471,6 +474,7 @@ test("a Gemini chat longer than one page of turns is read whole", async () => {
   const after = await waitForStatus("gemini", (s) => s.lastSuccessAt !== before.lastSuccessAt && !s.running, 60_000);
   assert.deepEqual(after.lastResult, { listed: 4, fetched: 1, failed: 0 }, "read whole, nothing reported missing");
   assert.deepEqual(fakeSites.geminiTurnTokens["c_eeee5555ffff6666"], [null, "turns-3", "turns-6"], "two older pages");
+  assert.ok(fakeSites.geminiPageSizes.slice(-3).every((size) => size === 100), "older pages keep the larger page size");
   assert.deepEqual(await resultTitles(popup, "小說第1輪提問"), ["長篇小說"], "the oldest turn is searchable");
   assert.deepEqual(await resultTitles(popup, "小說第7輪回答"), ["長篇小說"], "the newest too");
   assert.deepEqual(await resultTitles(popup, "小說第4輪B版"), ["長篇小說"], "the kept reply across a page boundary");

@@ -5,14 +5,15 @@ import {
   chatTurns,
   geminiSyncUrl,
   isSignedIn,
+  keptIdBefore,
   listChats,
+  MAX_TURN_PAGES,
   nextListToken,
+  nextTurnsToken,
   normalizeGeminiConversation,
   parseBatchResponse,
-  keptIdBefore,
-  MAX_TURN_PAGES,
-  nextTurnsToken,
   planTurnsPage,
+  requestedTurns,
   rewriteSyncCall,
 } from "../src/providers/gemini.ts";
 import { batchexecuteBody, fixture } from "./helpers.ts";
@@ -141,11 +142,19 @@ test("reads the turns' next-page token", () => {
 
 test("plans the next page of a chat's turns", () => {
   const start = { id: "c_1", tokens: [] as string[] };
-  assert.deepEqual(planTurnsPage(start, null), { action: "done" });
-  assert.deepEqual(planTurnsPage(start, "t1"), { action: "load", progress: { id: "c_1", tokens: ["t1"] } });
-  assert.deepEqual(planTurnsPage({ id: "c_1", tokens: ["t1", "t2"] }, "t1"), { action: "stop", reason: "repeat" });
+  const page = (token: string | null, full = true) => ({ token, full });
+  assert.deepEqual(planTurnsPage(start, page(null, false)), { action: "done" });
+  assert.deepEqual(planTurnsPage(start, page("t1")), { action: "load", progress: { id: "c_1", tokens: ["t1"] } });
+  assert.deepEqual(planTurnsPage({ id: "c_1", tokens: ["t1", "t2"] }, page("t1")), { action: "stop", reason: "repeat" });
   const full = { id: "c_1", tokens: Array.from({ length: MAX_TURN_PAGES - 1 }, (_, i) => `t${i}`) };
-  assert.deepEqual(planTurnsPage(full, "next"), { action: "stop", reason: "limit" });
+  assert.deepEqual(planTurnsPage(full, page("next")), { action: "stop", reason: "limit" });
+  assert.deepEqual(planTurnsPage(start, page(null)), { action: "stop", reason: "unconfirmed" }, "a full page without a token");
+});
+
+test("reads how many turns a read call asks for", () => {
+  assert.equal(requestedTurns(body(["hNvQHb", ["c_1", 100, null]])), 100);
+  assert.equal(requestedTurns(body(["MaZiqc", [35, null]])), null);
+  assert.equal(requestedTurns("not a body"), null);
 });
 
 test("points the open chat's first read call at an older page", () => {
