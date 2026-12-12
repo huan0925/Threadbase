@@ -1,3 +1,4 @@
+import { isNotLoggedIn } from "./providers/http.ts";
 import type { NormalizedConversation, SourceId } from "./types.ts";
 
 export interface ConversationSummary {
@@ -84,11 +85,14 @@ export async function syncProvider(
     let unchangedRun = 0;
     try {
       for await (const summary of group.conversations) {
-        // The same chat can sit in more than one list (say, the main list and a project).
-        if (seen.has(summary.id)) continue;
-        seen.add(summary.id);
-        listed++;
-        const unchanged = known.has(summary.id) && known.get(summary.id) === summary.updatedAt;
+        // The same chat can sit in more than one list (say, the main list and a
+        // project). It's handled once; later lists count it as unchanged.
+        const duplicate = seen.has(summary.id);
+        const unchanged = duplicate || (known.has(summary.id) && known.get(summary.id) === summary.updatedAt);
+        if (!duplicate) {
+          seen.add(summary.id);
+          listed++;
+        }
         if (!unchanged) {
           changed.push(summary);
           unchangedRun = 0;
@@ -127,6 +131,3 @@ function groupsOf(client: ProviderClient): AsyncIterable<ConversationGroup> {
   })();
 }
 
-function isNotLoggedIn(error: unknown): boolean {
-  return error instanceof Error && error.name === "NotLoggedInError";
-}

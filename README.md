@@ -370,7 +370,10 @@ chromium`) and `openssl`.
 
 1. Add a client in `src/providers/<service>.ts` implementing
    `ProviderClient` (`src/sync.ts`): list conversations newest first, fetch
-   and normalize one.
+   and normalize one. If the site keeps chats in several separately ordered
+   lists (like ChatGPT's archived chats and Projects), also implement
+   `listConversationGroups`; sync then reads every list, skips chats it has
+   already seen, and reports optional lists it couldn't read.
 2. Add a content script in `src/content/`, an entry in `scripts/build.mjs`,
    and the site to `public/manifest.json` (content script and
    `host_permissions`).

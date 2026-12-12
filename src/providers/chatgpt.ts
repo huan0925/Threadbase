@@ -1,6 +1,6 @@
 import type { ConversationGroup, ConversationSummary, ProviderClient } from "../sync.ts";
 import type { NormalizedConversation, NormalizedMessage, Role } from "../types.ts";
-import { getJson, NotLoggedInError, toEpochMs, type FetchLike } from "./http.ts";
+import { getJson, isNotLoggedIn, NotLoggedInError, toEpochMs, type FetchLike } from "./http.ts";
 
 /**
  * ChatGPT, read through the same endpoints chatgpt.com's own UI uses.
@@ -95,18 +95,27 @@ export function createChatGPTClient(fetch: FetchLike, origin = CHATGPT_ORIGIN): 
     }
   }
 
-  async function listProjectIds(): Promise<string[]> {
+  /**
+   * The user's own Projects, read from the sidebar. If a page fails, the
+   * projects read so far are kept and the error is returned alongside them.
+   */
+  async function listProjectIds(): Promise<{ ids: string[]; error?: unknown }> {
     const ids: string[] = [];
     const sidebar = "/backend-api/gizmos/snorlax/sidebar?owned_only=true&conversations_per_gizmo=0";
     const path = (cursor: string | null) => (cursor === null ? sidebar : `${sidebar}&cursor=${encodeURIComponent(cursor)}`);
-    for await (const page of pagesByCursor<ProjectSidebarPage>(path, null)) {
-      for (const item of page.items ?? []) {
-        // Seen both as items[].gizmo.id and, in some versions, items[].gizmo.gizmo.id.
-        const id = item.gizmo?.gizmo?.id ?? item.gizmo?.id;
-        if (id && !ids.includes(id)) ids.push(id);
+    try {
+      for await (const page of pagesByCursor<ProjectSidebarPage>(path, null)) {
+        for (const item of page.items ?? []) {
+          // Seen both as items[].gizmo.id and, in some versions, items[].gizmo.gizmo.id.
+          const id = item.gizmo?.gizmo?.id ?? item.gizmo?.id;
+          if (id && !ids.includes(id)) ids.push(id);
+        }
       }
+    } catch (error) {
+      if (isNotLoggedIn(error)) throw error;
+      return { ids, error };
     }
-    return ids;
+    return { ids };
   }
 
   async function* listProject(projectId: string): AsyncIterable<ConversationSummary> {
@@ -128,12 +137,11 @@ export function createChatGPTClient(fetch: FetchLike, origin = CHATGPT_ORIGIN): 
   ): AsyncIterable<T> {
     const seen = new Set<string>();
     for (let cursor = first; ; ) {
+      if (cursor !== null) seen.add(cursor);
       const page = await get<T>(path(cursor));
       yield page;
       const next = page.cursor === null || page.cursor === undefined ? "" : String(page.cursor);
       if (!page.items?.length || next === "" || seen.has(next)) return;
-      if (cursor !== null) seen.add(cursor);
-      seen.add(next);
       cursor = next;
     }
   }
@@ -153,17 +161,11 @@ export function createChatGPTClient(fetch: FetchLike, origin = CHATGPT_ORIGIN): 
       yield { name: "chats", optional: false, conversations: listByOffset(false) };
       yield { name: "archived chats", optional: true, conversations: listByOffset(true) };
 
-      let projectIds: string[];
-      try {
-        projectIds = await listProjectIds();
-      } catch (error) {
-        if (error instanceof NotLoggedInError) throw error;
-        yield { name: PROJECTS, optional: true, conversations: failing(error) };
-        return;
-      }
-      for (const projectId of projectIds) {
+      const projects = await listProjectIds();
+      for (const projectId of projects.ids) {
         yield { name: PROJECTS, optional: true, conversations: listProject(projectId) };
       }
+      if ("error" in projects) yield { name: PROJECTS, optional: true, conversations: failing(projects.error) };
     },
 
     async getConversation(id) {

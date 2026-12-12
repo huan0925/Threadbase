@@ -239,3 +239,17 @@ test("signing out during an optional list still stops the sync", async () => {
   const { target } = memoryTarget();
   await assert.rejects(syncProvider(client, target, { mode: "full" }), { name: "NotLoggedInError" });
 });
+
+test("in quick sync, chats already seen in an earlier list count as unchanged", async () => {
+  const main = ids("m", 30);
+  // A project whose chats are all in the main list too: quick sync shouldn't read it to the end.
+  const project = ids("m", 30);
+  const known = main.map((s): [string, number | null] => [s.id, s.updatedAt]);
+  const { client, listed } = groupedClient([
+    { name: "chats", items: [...ids("new", 1, 9), ...main] },
+    { name: "Projects", optional: true, items: project },
+  ]);
+  const { target } = memoryTarget(known);
+  await syncProvider(client, target, { mode: "quick" });
+  assert.equal(listed.filter((l) => l.startsWith("Projects/")).length, 20);
+});

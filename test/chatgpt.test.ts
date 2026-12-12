@@ -92,6 +92,10 @@ async function collectGroups(client: ReturnType<typeof createChatGPTClient>) {
   return groups;
 }
 
+async function collectGroupsStrict(client: ReturnType<typeof createChatGPTClient>) {
+  for await (const group of client.listConversationGroups!()) for await (const _ of group.conversations);
+}
+
 const LIST = "/backend-api/conversations?offset=0&limit=100&order=updated";
 const ARCHIVED = (offset: number) => `/backend-api/conversations?offset=${offset}&limit=100&order=updated&is_archived=true`;
 const SIDEBAR = "/backend-api/gizmos/snorlax/sidebar?owned_only=true&conversations_per_gizmo=0";
@@ -185,6 +189,31 @@ test("signing out while reading the project list stops the listing", async () =>
   await assert.rejects(collectGroupsStrict(client), { name: "NotLoggedInError" });
 });
 
-async function collectGroupsStrict(client: ReturnType<typeof createChatGPTClient>) {
-  for await (const group of client.listConversationGroups!()) for await (const _ of group.conversations);
-}
+test("a page that answers with the cursor it was asked for isn't read twice", async () => {
+  const site = fakeSite({
+    "/api/auth/session": { accessToken: "tok" },
+    [LIST]: { items: [], total: 0 },
+    [ARCHIVED(0)]: { items: [], total: 0 },
+    [SIDEBAR]: { items: [{ gizmo: { id: "g-p-aaa" } }], cursor: null },
+    "/backend-api/gizmos/g-p-aaa/conversations?cursor=0": { items: [{ id: "p1" }], cursor: "0" },
+  });
+  const groups = await collectGroups(createChatGPTClient(site.fetch));
+  assert.deepEqual(groups[2], { name: "Projects", optional: true, ids: ["p1"] });
+  assert.equal(site.requests.filter((r) => r.path.includes("g-p-aaa")).length, 1);
+});
+
+test("projects from sidebar pages read before a failing page are still synced", async () => {
+  const site = fakeSite({
+    "/api/auth/session": { accessToken: "tok" },
+    [LIST]: { items: [], total: 0 },
+    [ARCHIVED(0)]: { items: [], total: 0 },
+    [SIDEBAR]: { items: [{ gizmo: { id: "g-p-aaa" } }], cursor: "s2" },
+    [`${SIDEBAR}&cursor=s2`]: 404,
+    "/backend-api/gizmos/g-p-aaa/conversations?cursor=0": { items: [{ id: "p1" }], cursor: null },
+  });
+  const groups = await collectGroups(createChatGPTClient(site.fetch));
+  assert.deepEqual(groups.slice(2), [
+    { name: "Projects", optional: true, ids: ["p1"] },
+    { name: "Projects", optional: true, ids: "error: ChatGPT returned HTTP 404 for /backend-api/gizmos/snorlax/sidebar" },
+  ]);
+});

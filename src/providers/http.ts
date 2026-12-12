@@ -6,6 +6,11 @@ export class NotLoggedInError extends Error {
   }
 }
 
+/** By name, so it also matches errors that crossed a message boundary or another bundle. */
+export function isNotLoggedIn(error: unknown): boolean {
+  return error instanceof Error && error.name === "NotLoggedInError";
+}
+
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface GetJsonOptions {
