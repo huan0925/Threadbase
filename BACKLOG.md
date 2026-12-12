@@ -8,11 +8,6 @@ the README roadmap) as they ship.
 - [ ] **Verify Gemini paging past 100 chats on the real site.** v0.4.4 pages
       the chat list by reloading the sync tab with the next-page token. Being
       tested against a real account with more than 100 chats.
-- [ ] **Verify ChatGPT archived chats and Projects on a real account.** The
-      sync reads them (see
-      [the spec](docs/specs/chatgpt-archived-and-projects.md)); tested with a
-      fake chatgpt.com only. Check that they show up in search, that counts
-      look right, and that a project chat's link opens it.
 
 ## Done
 
@@ -20,8 +15,9 @@ the README roadmap) as they ship.
       Download a `.json` backup (or Markdown to read), and import it again.
       Import adds missing chats and keeps the newer copy of each.
 - [x] **Fast search for large histories** (v0.7.0).
-- [x] **ChatGPT archived chats and chats in your own Projects** (unreleased).
+- [x] **ChatGPT archived chats and chats in your own Projects** (v0.8.0).
       If either can't be read, the rest still syncs and the popup says so.
+      Checked on a real account: both show up in search.
 - [x] **Repo cleanup, mostly.** `main` is the default branch
       ([#1](https://github.com/huan0925/Threadbase/pull/1) merged) and the
       old v0.1.x CLI releases are gone.
@@ -29,8 +25,8 @@ the README roadmap) as they ship.
 ## Next
 
 - [ ] **Delete leftover git tags and branches (owner).** Tags `v0.1.1` and
-      `v0.1.2` (their releases are already gone), and branches already in
-      `main`: `claude/vigilant-carson-kirule`, `claude/project-thread-fdekmk`.
+      `v0.1.2` (their releases are already gone), and the branch
+      `claude/vigilant-carson-kirule`, which is already in `main`.
 - [ ] **Chrome Web Store listing.** This also gives automatic updates.
   - Remove `key` from the uploaded manifest. The store assigns its own ID,
     so store users start fresh or restore a backup.
