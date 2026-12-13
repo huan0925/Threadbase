@@ -5,6 +5,12 @@ the README roadmap) as they ship.
 
 ## In progress
 
+- [ ] **Faster Gemini sync that doesn't trip the robot check** (unreleased,
+      waiting on a real-account check). Opens chats inside the page instead
+      of loading them, reads in runs of 40 with 10-minute breaks, pauses
+      automatic syncs after a robot check, and lists only as far as there
+      are changes. The popup reports each run's page loads.
+
 - [ ] **Verify Gemini paging past 100 chats on the real site.** v0.4.4 pages
       the chat list by reloading the sync tab with the next-page token. Being
       tested against a real account with more than 100 chats.
