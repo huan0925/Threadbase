@@ -5,12 +5,6 @@ the README roadmap) as they ship.
 
 ## In progress
 
-- [ ] **Faster Gemini sync that doesn't trip the robot check** (unreleased,
-      waiting on a real-account check). Opens chats inside the page instead
-      of loading them, reads in runs of 40 with 10-minute breaks, pauses
-      automatic syncs after a robot check, and lists only as far as there
-      are changes. The popup reports each run's page loads.
-
 - [ ] **Verify Gemini paging past 100 chats on the real site.** v0.4.4 pages
       the chat list by reloading the sync tab with the next-page token. Being
       tested against a real account with more than 100 chats.
@@ -24,6 +18,12 @@ the README roadmap) as they ship.
 - [x] **ChatGPT archived chats and chats in your own Projects** (v0.8.0).
       If either can't be read, the rest still syncs and the popup says so.
       Checked on a real account: both show up in search.
+- [x] **Faster Gemini sync that doesn't trip the robot check** (v0.9.0).
+      Opens chats inside the page instead of loading them, reads in runs of
+      40 with 10-minute breaks, pauses automatic syncs after a robot check,
+      and lists only as far as there are changes. The popup reports each
+      run's page loads. Checked on a real account: 787 chats synced, a sync
+      with nothing new read 0 chats in 2 s, no robot check.
 - [x] **Repo cleanup, mostly.** `main` is the default branch
       ([#1](https://github.com/huan0925/Threadbase/pull/1) merged) and the
       old v0.1.x CLI releases are gone.
